@@ -1,0 +1,64 @@
+# immune compartment: settings for 5_subclustering and 6_annotation
+# HGCA lineages scored in 6_annotation (metadata/gca_annotation.xlsx)
+hgca_lineages: ["Lymphoid", "Myeloid"]
+# genes excluded from the HVGs in 5_subclustering: V(D)J segments, light chain constant genes, IGHGP
+hvg_exclude: '^(IG[HKL]V|TR[ABDG]V|IG[HKL][DJ]\d|TR[ABDG][DJ]\d|IGKC$|IGLC\d|IGLL5$|IGHGP$)'
+# first-pass clusters removed before re-processing in 5_subclustering
+remove:
+  resolution: 0.6
+  clusters: ["1", "3"] # stromal contamination; plasma + T cell doublets
+  reasons:
+    "1": >-
+      Stromal contamination / doublets: fibroblast genes (COL3A1 in 90% of cells, PRKG1, RBMS3)
+      in immune cells, ~2x the median counts of other immune clusters and 97% of cells called
+      doublets by scDblFinder.
+    "3": >-
+      Plasma cell + T cell doublets: 85% of cells carry both a complete plasma cell program
+      (JCHAIN, IGHA1, MZB1) and T cell genes (CD3, TRAC, IL7R, CD247) at T cell levels. Total
+      counts (median ~2,200) and PTPRC expression match the sum of a plasma cell and a T cell,
+      and 85% of cells are called doublets. High PTPRC reflects the T cell component.
+# provisional annotation of the first-pass clusters (before removal), kept as
+# first_pass_label in 5_subclustering for comparison; not used by 6_annotation
+first_pass:
+  resolution: 0.6
+  clusters:
+    "0": "PC_IgA" # IgA2-high
+    "1": "Stromal_contamination" # COL3A1, PRKG1, 2x counts, 97% doublets
+    "2": "PC_IgA" # IgA1
+    "3": "PC_T_doublets" # full PC + T cell programs, 2x counts, 85% doublets
+    "4": "PC_IgG" # IgG3/IgG4
+    "5": "T_cells" # CD247, SKAP1, FOXP3; CD4-leaning
+    "6": "T_cells" # STAT4, SYTL3; CD8-leaning
+    "7": "PC_IgG" # IgG1/IgG2
+    "8": "PC_IgM"
+    "9": "Mast_cells" # KIT, CPA3, IL1RL1
+    "10": "Myeloid" # HLA-DR, CD74, LYZ, C1QB
+    "11": "B_cells" # MS4A1, BANK1, PAX5
+    "12": "ILC3" # KIT, IL7R, no CD3E; tentative
+# provisional annotation (6_annotation) of the re-processed clusters:
+# clusters -> cell_type_3, cell_type_2 groups cell_type_3
+resolution: 0.8
+clusters:
+  "0": "PC_IgA2" # IGHA2 100%
+  "1": "PC_IgA1" # IGHA1 100%, IGHA2 19%
+  "2": "PC_IgG3_IgG4" # IGHG3 99%, IGHG4 82%
+  "3": "PC_IgG1_IgG2" # IGHG1 66%, IGHG2 25%
+  "4": "T_CD8" # CD8A, CD8B, GZMK, NKG7, KLRG1; tentative
+  "5": "ILC3" # KIT 60%, RORC 10%, IL7R, PCDH9, no CD3E; tentative
+  "6": "T_CD4_Treg" # CTLA4 25%, IL2RA 20%, FOXP3, CD4; tentative
+  "7": "T_CD4" # IL7R 58%, STAT4, CAMK4; tentative
+  "8": "Myeloid" # HLA-DR, CD74, LYZ, C1QB, CD163
+  "9": "B_cells" # MS4A1, BANK1, PAX5
+  "10": "PC_IgM" # IGHM 100%
+  "11": "Mast_cells" # IL1RL1, KIT, CPA3
+cell_type_2:
+  PC_IgA2: "PC_IgA"
+  PC_IgA1: "PC_IgA"
+  PC_IgG3_IgG4: "PC_IgG"
+  PC_IgG1_IgG2: "PC_IgG"
+  T_CD8: "T_ILC_NK"
+  ILC3: "T_ILC_NK"
+  T_CD4_Treg: "T_ILC_NK"
+  T_CD4: "T_ILC_NK"
+# cell_type_2 groups saved by 6_annotation for subclustering in 5_subclustering
+subcluster: ["T_ILC_NK"]

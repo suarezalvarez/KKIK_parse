@@ -1,0 +1,367 @@
+---
+title: "Merge of the annotated compartments"
+author: "Martín Suárez Álvarez"
+date: today
+format:
+    html:
+        embed-resources: true
+        code-fold: true
+        theme: minty
+        toc: true
+jupyter: kkik_parse
+---
+
+# Pre
+
+::: {.callout-note}
+The `uv` python interpreter lives in `~/minstallation/.venvs/KKIK_parse/bin/python`
+
+Render from the project root after `6_annotation` has been rendered for every compartment and subset:
+
+```bash
+quarto render 7_merge/7_merge.qmd
+```
+:::
+
+The global object from `4_annotation` is subset to the cells kept after re-processing (`5_subclustering`) and annotation (`6_annotation`) of each compartment, and the annotation of each compartment is added:
+
+- `cell_type_1`: compartment (Epithelial, Stromal, Immune).
+- `cell_type_2`: general cell type.
+- `cell_type_3`: refined cell type.
+
+Subsets that were subclustered (listed under `subcluster` in `config/annotation/<compartment>.yaml`, e.g. `T_ILC_NK` in Immune) take their `cell_type_2` and `cell_type_3` from their own `6_annotation` output; cells of the subset removed during its re-processing or annotation are removed from the merged object.
+
+```{python}
+import scanpy as sc
+import pandas as pd
+import os
+import matplotlib.pyplot as plt
+import harmonypy as hm
+import plotnine as gg
+import yaml
+import session_info
+```
+
+Figure settings:
+
+```{python}
+plt.rcParams["font.sans-serif"] = "Nimbus sans"
+```
+
+Random settings / parameters (as in `5_subclustering`):
+
+```{python}
+step = "7_merge"
+random_state = 275
+n_pcs = 30
+min_dist = 0.8
+spread = 1.0
+resolutions = [0.2, 0.4, 0.6, 0.8, 1.0, 1.2]
+compartments = ["Epithelial", "Stromal", "Immune"]
+```
+
+Create folders for outputs:
+
+```{python}
+resdir = f"{step}/outputs/files"
+os.makedirs(resdir, exist_ok=True)
+```
+
+# Collect the annotation
+
+```{python}
+def read_config(name):
+    with open(f"config/annotation/{name.lower()}.yaml") as fh:
+        return yaml.safe_load(fh) or {}
+
+
+def read_labels(name):
+    obs = sc.read_h5ad(f"6_annotation/outputs/{name}/files/sc.h5ad", backed="r").obs
+    return obs[["cell_type_2", "cell_type_3"]].astype(str)
+
+
+labels = []
+for compartment in compartments:
+    lab = read_labels(compartment)
+    for subset in read_config(compartment).get("subcluster", []):
+        sub = read_labels(subset)
+        in_subset = lab["cell_type_2"] == subset
+        lab = pd.concat([lab[~in_subset], sub])
+        print(
+            f"{compartment}: {in_subset.sum()} cells labelled {subset}, "
+            f"{len(sub)} kept and re-labelled from 6_annotation/outputs/{subset}"
+        )
+    labels.append(lab.assign(cell_type_1=compartment))
+labels = pd.concat(labels)
+```
+
+Cells annotated in more than one compartment (should be 0): `{python} int(labels.index.duplicated().sum())`
+
+# Build the merged object
+
+```{python}
+adata = sc.read_h5ad("4_annotation/outputs/files/sc.h5ad")
+```
+
+Cells per compartment in `4_annotation` and after re-processing and annotation:
+
+```{python}
+pd.DataFrame(
+    {
+        "4_annotation": adata.obs["cell_type_1"].value_counts(),
+        "annotated": labels["cell_type_1"].value_counts(),
+    }
+).assign(removed=lambda d: d["4_annotation"] - d["annotated"])
+```
+
+Annotated cells missing from the global object (should be 0): `{python} int((~labels.index.isin(adata.obs_names)).sum())`
+
+## Removed cells per sample
+
+Cells of `4_annotation` that are not in the merged object were removed in `5_subclustering` (low quality, contamination or doublet clusters) or `6_annotation` (excluded cell types). Most of the cells removed in the stromal compartment are the low-quality global clusters 0-2 of `4_annotation`, so the fraction removed per sample is mainly a measure of sample quality. Samples losing more than half of their cells (`max_removed`) are flagged; their composition is less reliable, and composition analyses should be checked without them.
+
+```{python}
+max_removed = 0.5
+global_obs = adata.obs[["sample", "condition", "cell_type_1", "total_counts"]].copy()
+global_obs["kept"] = global_obs.index.isin(labels.index)
+per_sample = (
+    global_obs.groupby("sample", observed=True)
+    .agg(
+        condition=("condition", "first"),
+        cells=("kept", "size"),
+        kept=("kept", "sum"),
+        median_counts_all=("total_counts", "median"),
+    )
+    .join(
+        global_obs[~global_obs["kept"]]
+        .groupby(["sample", "cell_type_1"], observed=True)
+        .size()
+        .unstack(fill_value=0)
+        .add_prefix("removed_")
+    )
+    .fillna(0)
+)
+per_sample["removed"] = per_sample["cells"] - per_sample["kept"]
+per_sample["pct_removed"] = (100 * per_sample["removed"] / per_sample["cells"]).round(1)
+per_sample["pct_of_all_removed"] = (100 * per_sample["removed"] / per_sample["removed"].sum()).round(1)
+per_sample["flagged"] = per_sample["pct_removed"] > 100 * max_removed
+flagged_samples = per_sample.index[per_sample["flagged"]].tolist()
+per_sample.sort_values("pct_removed", ascending=False)
+```
+
+Flagged samples: `{python} flagged_samples`
+
+```{python}
+from scipy.stats import spearmanr
+
+rho, pval = spearmanr(per_sample["median_counts_all"], per_sample["pct_removed"])
+(
+    gg.ggplot(per_sample.reset_index(), gg.aes(x="median_counts_all", y="pct_removed", color="condition"))
+    + gg.geom_point(size=3)
+    + gg.geom_hline(yintercept=100 * max_removed, linetype="dashed")
+    + gg.geom_text(
+        gg.aes(label="sample"),
+        data=per_sample[per_sample["flagged"]].reset_index(),
+        size=7,
+        nudge_y=3,
+    )
+    + gg.theme_bw()
+    + gg.labs(
+        x="median counts per cell of the sample (4_annotation)",
+        y="% of cells removed",
+        title=f"Spearman rho = {rho:.2f}, p = {pval:.1e}",
+    )
+).show()
+```
+
+```{python}
+(
+    gg.ggplot(
+        per_sample.reset_index().melt(
+            id_vars=["sample", "condition"],
+            value_vars=["kept"] + [c for c in per_sample.columns if c.startswith("removed_")],
+            var_name="status",
+            value_name="n_cells",
+        ),
+        gg.aes(x="sample", y="n_cells", fill="status"),
+    )
+    + gg.geom_col()
+    + gg.facet_grid(". ~ condition", scales="free_x", space="free_x")
+    + gg.theme_bw()
+    + gg.theme(axis_text_x=gg.element_text(rotation=90), figure_size=(12, 5))
+).show()
+```
+
+```{python}
+adata = adata[labels.index].copy()
+adata.obs["leiden_global"] = adata.obs["leiden_1.0"]
+adata.obs = adata.obs.drop(columns=[c for c in adata.obs.columns if c.startswith("leiden_0") or c.startswith("leiden_1")])
+adata.obs["cell_type_1"] = labels["cell_type_1"]
+for level in ["cell_type_1", "cell_type_2", "cell_type_3"]:
+    adata.obs[level] = pd.Categorical(labels[level])
+adata.obsm["umap_global"] = adata.obsm.pop("umap_harmony")
+for key in ["X_umap", "X_pca", "X_pca_harmony"]:
+    adata.obsm.pop(key, None)
+adata.obsp.clear()
+adata.varm.clear()
+for key in list(adata.uns):
+    if key not in ["sample_colors", "condition_colors"]:
+        del adata.uns[key]
+```
+
+Add doublet scores from `0_QC/01_scDblFinder.qmd`:
+
+```{python}
+doublets = pd.read_csv("0_QC/outputs/files/scDblFinder.csv", index_col="barcode")
+adata.obs = adata.obs.drop(columns=doublets.columns, errors="ignore").join(doublets)
+```
+
+The merged object has `{python} adata.n_obs` cells.
+
+# Dimensional reduction of the annotated cells
+
+The global embedding was computed with the low-quality, contamination and doublet cells; it is kept as `umap_global`. HVGs, PCA, Harmony (by sample), neighbours and UMAP are recomputed on the annotated cells, with the same settings as `5_subclustering`. V(D)J segments and light chain constant genes (`hvg_exclude` of the immune compartment) are excluded from the HVGs so that plasma cell clonality does not drive the embedding.
+
+```{python}
+hvg_exclude = read_config("Immune").get("hvg_exclude")
+adata.X = adata.layers["lognorm"].copy()
+sc.pp.highly_variable_genes(adata, layer="lognorm", batch_key="sample")
+excluded = adata.var_names.str.match(hvg_exclude) & adata.var["highly_variable"]
+adata.var.loc[excluded, "highly_variable"] = False
+sc.pp.pca(adata, mask_var="highly_variable", random_state=random_state)
+harmony_out = hm.run_harmony(adata.obsm["X_pca"][:, :n_pcs], adata.obs, "sample", random_state=random_state)
+adata.obsm["X_pca_harmony"] = harmony_out.Z_corr
+sc.pp.neighbors(adata, use_rep="X_pca_harmony", random_state=random_state, key_added="nn_harmony")
+sc.tl.umap(
+    adata,
+    random_state=random_state,
+    neighbors_key="nn_harmony",
+    key_added="umap_harmony",
+    min_dist=min_dist,
+    spread=spread,
+)
+```
+
+HVGs excluded by `hvg_exclude`: `{python} int(excluded.sum())`; HVGs used: `{python} int(adata.var["highly_variable"].sum())`
+
+# Annotation
+
+```{python}
+#| output: asis
+print("::: {.panel-tabset}\n")
+for level in ["cell_type_1", "cell_type_2", "cell_type_3"]:
+    print(f"\n## {level}\n")
+    sc.pl.embedding(adata, basis="umap_harmony", color=level, legend_fontsize=7)
+    sc.pl.embedding(adata, basis="umap_global", color=level, legend_fontsize=7, title=f"{level} (global UMAP)")
+print("\n:::\n")
+```
+
+```{python}
+sc.pl.embedding(adata, basis="umap_harmony", color=["sample", "condition", "scDblFinder.score"], ncols=3)
+```
+
+Cells per cell type:
+
+```{python}
+(
+    adata.obs.groupby(["cell_type_1", "cell_type_2", "cell_type_3"], observed=True)
+    .size()
+    .rename("n")
+    .reset_index()
+)
+```
+
+## Markers per cell type
+
+```{python}
+#| output: asis
+print("::: {.panel-tabset}\n")
+for level in ["cell_type_2", "cell_type_3"]:
+    print(f"\n### {level}\n")
+    sc.tl.rank_genes_groups(adata, groupby=level, method="wilcoxon", use_raw=False, key_added=f"markers_{level}")
+    sc.pl.rank_genes_groups_dotplot(adata, key=f"markers_{level}", n_genes=3)
+print("\n:::\n")
+```
+
+## Composition
+
+```{python}
+#| output: asis
+print("::: {.panel-tabset}\n")
+for level in ["cell_type_1", "cell_type_2", "cell_type_3"]:
+    print(f"\n### {level}\n")
+    (
+        gg.ggplot(adata.obs, gg.aes(x="sample", fill=level))
+        + gg.geom_bar(position="fill")
+        + gg.facet_grid(". ~ condition", scales="free_x", space="free_x")
+        + gg.theme_bw()
+        + gg.theme(axis_text_x=gg.element_text(rotation=90), figure_size=(12, 5))
+        + gg.labs(y="proportion")
+    ).show()
+print("\n:::\n")
+```
+
+## Quality of the kept cells in flagged samples
+
+Kept cells of the flagged samples (`{python} flagged_samples`) are compared with the kept cells of the other samples, per cell type, to check whether they are still shallower after removing the low-quality clusters. `adata.obs["sample_flagged"]` marks them in the saved object.
+
+```{python}
+adata.obs["sample_flagged"] = adata.obs["sample"].isin(flagged_samples)
+adata.obs["sample_group"] = adata.obs["sample_flagged"].map({True: "flagged", False: "other"})
+(
+    adata.obs.groupby(["cell_type_2", "sample_group"], observed=True)
+    .agg(
+        n=("total_counts", "size"),
+        median_counts=("total_counts", "median"),
+        median_genes=("n_genes_by_counts", "median"),
+        median_pct_mt=("pct_counts_mt", "median"),
+    )
+    .round(1)
+    .unstack("sample_group")
+)
+```
+
+```{python}
+#| output: asis
+print("::: {.panel-tabset}\n")
+for metric in ["log1p_total_counts", "log1p_n_genes_by_counts", "pct_counts_mt"]:
+    print(f"\n### {metric}\n")
+    (
+        gg.ggplot(adata.obs, gg.aes(x="cell_type_2", y=metric, fill="sample_group"))
+        + gg.geom_violin(scale="width", size=0.3)
+        + gg.facet_grid(". ~ cell_type_1", scales="free_x", space="free_x")
+        + gg.theme_bw()
+        + gg.theme(axis_text_x=gg.element_text(rotation=90), figure_size=(12, 5))
+        + gg.labs(x="", fill="")
+    ).show()
+print("\n:::\n")
+```
+
+Composition (`cell_type_2`) of the flagged samples and the other samples, per condition. A different composition in the flagged samples, beyond what the condition explains, suggests that the removal was not neutral across cell types.
+
+```{python}
+(
+    gg.ggplot(adata.obs, gg.aes(x="sample_group", fill="cell_type_2"))
+    + gg.geom_bar(position="fill")
+    + gg.facet_grid(". ~ condition")
+    + gg.theme_bw()
+    + gg.theme(figure_size=(8, 6))
+    + gg.labs(x="", y="proportion")
+).show()
+```
+
+# Save
+
+```{python}
+sc.write(adata=adata, filename=f"{resdir}/sc.h5ad", ext="h5ad")
+adata.obs[["sample", "condition", "cell_type_1", "cell_type_2", "cell_type_3", "sample_flagged"]].to_csv(
+    f"{resdir}/annotation.csv", index_label="barcode"
+)
+per_sample.to_csv(f"{resdir}/removed_per_sample.csv")
+```
+
+# Session info
+
+```{python}
+session_info.show(std_lib=True, dependencies=True)
+```

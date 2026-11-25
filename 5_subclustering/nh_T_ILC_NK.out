@@ -1,0 +1,73 @@
+Wed Nov 11 02:31:43 PM CET 2026
+
+Starting kkik_parse kernel...[IPKernelApp] WARNING | Kernel is running over TCP without encryption. All communication (including code and outputs) is sent in plain text and is susceptible to eavesdropping. Use IPC transport or launch with kernel manager-provisioned CurveZMQ keys to enable transport encryption.
+Done
+
+Executing '5_subclustering.quarto_ipynb'
+  Cell 1/37: ''...Done
+  Cell 2/37: ''...Done
+  Cell 3/37: ''...Done
+  Cell 4/37: ''...Done
+  Cell 5/37: ''...Done
+  Cell 6/37: ''...Done
+  Cell 7/37: ''...Done
+  Cell 8/37: ''...Done
+  Cell 9/37: ''...Done
+  Cell 10/37: ''...Done
+  Cell 11/37: ''...Done
+  Cell 12/37: ''...Done
+  Cell 13/37: ''...Done
+  Cell 14/37: ''...Done
+  Cell 15/37: ''...Done
+  Cell 16/37: ''...Done
+  Cell 17/37: ''...Done
+  Cell 18/37: ''...Done
+  Cell 19/37: ''...Done
+  Cell 20/37: ''...Done
+  Cell 21/37: ''...Done
+  Cell 22/37: ''...Done
+  Cell 23/37: ''...Done
+  Cell 24/37: ''...Done
+  Cell 25/37: ''...Done
+  Cell 26/37: ''...Done
+  Cell 27/37: ''...Done
+  Cell 28/37: ''...Done
+  Cell 29/37: ''...Done
+  Cell 30/37: ''...Done
+  Cell 31/37: ''...Done
+  Cell 32/37: ''...Done
+  Cell 33/37: ''...Done
+  Cell 34/37: ''...Done
+  Cell 35/37: ''...Done
+  Cell 36/37: ''...Done
+  Cell 37/37: ''...Done
+
+[1mpandoc [22m
+  to: html
+  output-file: 5_subclustering.html
+  standalone: true
+  embed-resources: true
+  section-divs: true
+  html-math-method: mathjax
+  wrap: none
+  default-image-extension: png
+  toc: true
+  variables: {}
+  
+[1mmetadata[22m
+  document-css: false
+  link-citations: true
+  date-format: long
+  lang: en
+  engines:
+    - path: /home/marsua/minstallation/miniforge3/share/quarto/extension-subtrees/julia-engine/_extensions/julia-engine/julia-engine.js
+  title: Compartment re-processing
+  author: Martín Suárez Álvarez
+  date: today
+  jupyter: kkik_parse
+  theme: minty
+  
+Output created: 5_subclustering.html
+
+EXIT: 0
+Wed Nov 11 02:36:33 PM CET 2026

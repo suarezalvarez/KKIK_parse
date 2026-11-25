@@ -66,9 +66,15 @@ qc_metrics = [
     "pct_counts_ribo",
 ]
 lineage_markers = ["EPCAM", "KRT8", "PTPRC", "CD3E", "CD79A", "COL1A1", "PDGFRA", "PECAM1"]
-with open("config/annotation.yaml") as fh:
-    annotation = yaml.safe_load(fh)
-removal = (annotation.get(compartment.lower()) or {}).get("remove")
+config_file = f"config/annotation/{compartment.lower()}.yaml"
+settings = {}
+if os.path.exists(config_file):
+    with open(config_file) as fh:
+        settings = yaml.safe_load(fh) or {}
+removal = settings.get("remove")
+input_file = settings.get("input", f"4_annotation/outputs/files/{compartment}.h5ad")
+hvg_exclude = settings.get("hvg_exclude")
+lineage_markers = settings.get("lineage_markers", lineage_markers)
 ```
 
 Create folders for outputs:
@@ -78,18 +84,28 @@ resdir = f"{step}/outputs/{compartment}/files"
 os.makedirs(resdir, exist_ok=True)
 ```
 
-Read the `{python} compartment` object from the annotation step:
+Read the `{python} compartment` object (`{python} input_file`):
 
 ```{python}
-adata = sc.read_h5ad(f"4_annotation/outputs/files/{compartment}.h5ad")
+adata = sc.read_h5ad(input_file)
 ```
 
 The `{python} compartment` compartment has `{python} adata.n_obs` cells.
 
-Remove results computed on the full dataset, keeping the global clusters as a reference:
+Add doublet scores from `0_QC/01_scDblFinder.qmd`:
 
 ```{python}
-adata.obs["leiden_global"] = adata.obs["leiden_1.0"]
+doublets = pd.read_csv("0_QC/outputs/files/scDblFinder.csv", index_col="barcode")
+adata.obs = adata.obs.drop(columns=doublets.columns, errors="ignore").join(doublets)
+```
+
+Cells without a doublet score (should be 0): `{python} int(adata.obs["scDblFinder.score"].isna().sum())`
+
+Remove results computed on the full dataset (or on the parent compartment), keeping the global clusters as a reference:
+
+```{python}
+if "leiden_global" not in adata.obs:
+    adata.obs["leiden_global"] = adata.obs["leiden_1.0"]
 adata.obs = adata.obs.drop(columns=[c for c in adata.obs.columns if c.startswith("leiden_0") or c.startswith("leiden_1")])
 for key in list(adata.uns):
     if key not in ["sample_colors", "qc_status_colors"]:
@@ -149,27 +165,29 @@ Sanity check: the max of counts should be an integer, and logcounts is probably 
 
 Selection using `seurat` method with `sample` as batch, recomputed within the compartment.
 
-In the immune compartment, variable immunoglobulin and TCR segments (V, D, J genes) are excluded from the HVGs so that clonality does not drive the clustering of B, plasma and T cells. Constant genes (e.g. *IGHA1*, *IGHG1*, *IGKC*, *TRAC*) are kept, as they reflect isotype.
+Genes matching `hvg_exclude` in `config/annotation/<compartment>.yaml` are excluded from the HVGs:
+
+- `Immune`: variable immunoglobulin and TCR segments (V, D, J genes), light chain constant genes (*IGKC*, *IGLC*, *IGLL5*) and the *IGHGP* pseudogene, so that clonality (including kappa/lambda usage) does not drive the clustering of B, plasma and T cells. Heavy chain constant genes (e.g. *IGHA1*, *IGHG1*, *IGHM*) and *TRAC* are kept, as they reflect isotype.
+- `T_ILC_NK`: in addition, all immunoglobulin constant genes and *JCHAIN*, as in T, ILC and NK cells they only reflect ambient RNA from plasma cells.
+
+Excluded pattern: `{python} hvg_exclude`
 
 ```{python}
-vdj_pattern = r"^(IG[HKL]V|TR[ABDG]V|IG[HKL][DJ]\d|TR[ABDG][DJ]\d)"
-
-
 def select_hvgs(adata):
-    """Select HVGs; in the immune compartment, drop V(D)J genes. Returns the number dropped."""
+    """Select HVGs and drop genes matching hvg_exclude. Returns the number dropped."""
     sc.pp.highly_variable_genes(adata, layer="lognorm", batch_key="sample")
-    if compartment != "Immune":
+    if not hvg_exclude:
         return 0
-    vdj = adata.var_names.str.match(vdj_pattern) & adata.var["highly_variable"]
-    adata.var.loc[vdj, "highly_variable"] = False
-    return int(vdj.sum())
+    excluded = adata.var_names.str.match(hvg_exclude) & adata.var["highly_variable"]
+    adata.var.loc[excluded, "highly_variable"] = False
+    return int(excluded.sum())
 
 
-n_vdj_removed = select_hvgs(adata)
+n_hvg_excluded = select_hvgs(adata)
 sc.pl.highly_variable_genes(adata, show=True)
 ```
 
-Number of HVGs: `{python} int(adata.var["highly_variable"].sum())` (V(D)J genes removed: `{python} n_vdj_removed`)
+Number of HVGs: `{python} int(adata.var["highly_variable"].sum())` (excluded by `hvg_exclude`: `{python} n_hvg_excluded`)
 
 # Dimensional reduction
 
@@ -231,13 +249,17 @@ fig.show()
 ```
 
 ```{python}
-sc.pl.embedding(adata, basis="umap_harmony", color=["condition", "leiden_global"])
+sc.pl.embedding(
+    adata,
+    basis="umap_harmony",
+    color=["condition", "leiden_global"] + [c for c in ["cell_type_2", "cell_type_3"] if c in adata.obs],
+)
 sc.pl.embedding(adata, basis="umap_harmony", color=qc_metrics, cmap="magma")
 ```
 
-## Lineage markers
+## Marker genes
 
-Cells from other compartments (contamination or doublets) should show up here.
+By default, lineage markers of the main compartments, so that cells from other compartments (contamination or doublets) show up here. Compartments can define their own list as `lineage_markers` in `config/annotation/<compartment>.yaml` (e.g. T, ILC and NK cell markers for `T_ILC_NK`). The same genes are shown per cluster as dotplots in the clustering section (colour scaled per gene).
 
 ```{python}
 sc.pl.embedding(
@@ -247,6 +269,12 @@ sc.pl.embedding(
     cmap="magma",
     ncols=4,
 )
+```
+
+## Doublets
+
+```{python}
+sc.pl.embedding(adata, basis="umap_harmony", color=["scDblFinder.score", "scDblFinder.class"])
 ```
 
 # Leiden clustering
@@ -292,6 +320,14 @@ print("::: {.panel-tabset}\n")
 for res in resolutions:
     print(f"\n### {res}\n")
     sc.pl.rank_genes_groups_dotplot(adata, key=f"markers_{res}", n_genes=5)
+    sc.pl.rank_genes_groups(adata, key=f"markers_{res}", n_genes=20, sharey=False, ncols=4)
+    sc.pl.dotplot(
+        adata,
+        var_names=[g for g in lineage_markers if g in adata.var_names],
+        groupby=f"leiden_{res}",
+        standard_scale="var",
+        title=f"Marker genes, leiden {res}",
+    )
 print("\n:::\n")
 ```
 
@@ -321,7 +357,7 @@ for res in resolutions:
     print(f"\n### {res}\n")
     sc.pl.violin(
         adata,
-        ["log1p_total_counts", "log1p_n_genes_by_counts", "pct_counts_mt"],
+        ["log1p_total_counts", "log1p_n_genes_by_counts", "pct_counts_mt", "scDblFinder.score"],
         groupby=f"leiden_{res}",
         rotation=90,
         size=0,
@@ -332,20 +368,9 @@ print("\n:::\n")
 
 # Re-processing after removing low-quality clusters
 
-Only applied when `config/annotation.yaml` defines `remove` for this compartment (currently `Stromal`): the listed first-pass clusters are removed and the compartment is processed again, so that HVGs, PCA and Harmony are not driven by low-quality cells.
+Only applied when `config/annotation/<compartment>.yaml` defines `remove` for this compartment: the listed clusters (low quality, contamination or doublets) are removed and the compartment is processed again, so that HVGs, PCA and Harmony are not driven by these cells.
 
-```{python}
-if removal:
-    remove_key = f"leiden_{removal['resolution']}"
-    to_remove = adata.obs[remove_key].isin([str(c) for c in removal["clusters"]])
-    display(
-        adata.obs.groupby(to_remove.map({True: "removed", False: "kept"}))[
-            ["total_counts", "n_genes_by_counts", "pct_counts_mt"]
-        ]
-        .median()
-        .assign(n=to_remove.map({True: "removed", False: "kept"}).value_counts())
-    )
-```
+`remove` is either one entry or a list of rounds. The first round removes clusters of the first-pass clustering above; each later round removes clusters of the clustering obtained after the previous round (e.g. contamination that only separates after low-quality cells are gone). The clusters each round started from are kept for comparison: `leiden_first_pass` for round 1 and `leiden_pass<n>` for round n. Provisional labels are kept as `first_pass_label` (from `first_pass`) and `pass<n>_label` (from `labels` in round n).
 
 ```{python}
 def process(adata):
@@ -391,8 +416,24 @@ def process(adata):
     return adata
 
 
-if removal:
-    adata = adata[~to_remove].copy()
+def removal_evidence(adata, key, to_remove):
+    return (
+        adata.obs.assign(removed=to_remove)
+        .groupby(key, observed=True)
+        .agg(
+            n=("total_counts", "size"),
+            removed=("removed", "first"),
+            median_counts=("total_counts", "median"),
+            median_genes=("n_genes_by_counts", "median"),
+            median_pct_mt=("pct_counts_mt", "median"),
+            median_doublet_score=("scDblFinder.score", "median"),
+            pct_doublets=("scDblFinder.class", lambda s: 100 * (s == "doublet").mean()),
+        )
+        .round(2)
+    )
+
+
+def reset(adata):
     adata.obs = adata.obs.drop(columns=[f"leiden_{res}" for res in resolutions])
     adata.obs = adata.obs.apply(lambda c: c.cat.remove_unused_categories() if c.dtype == "category" else c)
     for key in list(adata.uns):
@@ -401,7 +442,34 @@ if removal:
     adata.obsm.clear()
     adata.obsp.clear()
     adata.varm.clear()
+    return adata
+
+
+rounds = removal if isinstance(removal, list) else ([removal] if removal else [])
+```
+
+```{python}
+#| output: asis
+for i, rnd in enumerate(rounds, start=1):
+    remove_key = f"leiden_{rnd['resolution']}"
+    to_remove = adata.obs[remove_key].isin([str(c) for c in rnd["clusters"]])
+    print(f"\n## Round {i}: clusters {', '.join(map(str, rnd['clusters']))} at resolution {rnd['resolution']}\n")
+    print(removal_evidence(adata, remove_key, to_remove).to_html())
+    print()
+    for cl in rnd["clusters"]:
+        reason = rnd.get("reasons", {}).get(str(cl), f"no justification given in {config_file}")
+        print(f"- **Cluster {cl}**: {reason}")
+    print()
+    pass_name = "first_pass" if i == 1 else f"pass{i}"
+    adata.obs[f"leiden_{pass_name}"] = adata.obs[remove_key].astype(str).astype("category")
+    labels = settings.get("first_pass") if i == 1 else rnd.get("labels")
+    if labels:
+        adata.obs[f"{pass_name}_label"] = (
+            adata.obs[f"leiden_{labels['resolution']}"].astype(str).map(labels["clusters"]).astype("category")
+        )
+    adata = reset(adata[~to_remove].copy())
     adata = process(adata)
+    print(f"\nCells after round {i}: {adata.n_obs}\n")
 ```
 
 Cells after removal: `{python} adata.n_obs`
@@ -409,7 +477,13 @@ Cells after removal: `{python} adata.n_obs`
 ```{python}
 if removal:
     sc.pl.embedding(adata, basis="umap_harmony", color=["sample", "condition", "leiden_global"])
-    sc.pl.embedding(adata, basis="umap_harmony", color=qc_metrics, cmap="magma")
+    sc.pl.embedding(
+        adata,
+        basis="umap_harmony",
+        color=[c for c in adata.obs.columns if c.startswith(("leiden_first_pass", "leiden_pass", "first_pass_label")) or (c.startswith("pass") and c.endswith("_label"))],
+        legend_loc="on data",
+    )
+    sc.pl.embedding(adata, basis="umap_harmony", color=qc_metrics + ["scDblFinder.score"], cmap="magma")
     sc.pl.embedding(
         adata,
         basis="umap_harmony",
@@ -427,9 +501,17 @@ if removal:
         print(f"\n### {res}\n")
         sc.pl.embedding(adata, basis="umap_harmony", color=f"leiden_{res}", legend_loc="on data")
         sc.pl.rank_genes_groups_dotplot(adata, key=f"markers_{res}", n_genes=5)
+        sc.pl.rank_genes_groups(adata, key=f"markers_{res}", n_genes=20, sharey=False, ncols=4)
+        sc.pl.dotplot(
+            adata,
+            var_names=[g for g in lineage_markers if g in adata.var_names],
+            groupby=f"leiden_{res}",
+            standard_scale="var",
+            title=f"Marker genes, leiden {res}",
+        )
         sc.pl.violin(
             adata,
-            ["log1p_total_counts", "log1p_n_genes_by_counts", "pct_counts_mt"],
+            ["log1p_total_counts", "log1p_n_genes_by_counts", "pct_counts_mt", "scDblFinder.score"],
             groupby=f"leiden_{res}",
             rotation=90,
             size=0,

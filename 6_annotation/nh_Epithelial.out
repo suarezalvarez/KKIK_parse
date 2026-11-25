@@ -1,0 +1,58 @@
+Wed Nov 11 05:09:16 PM CET 2026
+== 6_annotation Epithelial
+
+Starting kkik_parse kernel...[IPKernelApp] WARNING | Kernel is running over TCP without encryption. All communication (including code and outputs) is sent in plain text and is susceptible to eavesdropping. Use IPC transport or launch with kernel manager-provisioned CurveZMQ keys to enable transport encryption.
+Done
+
+Executing '6_annotation.quarto_ipynb'
+  Cell 1/21: ''...Done
+  Cell 2/21: ''...Done
+  Cell 3/21: ''...Done
+  Cell 4/21: ''...Done
+  Cell 5/21: ''...Done
+  Cell 6/21: ''...Done
+  Cell 7/21: ''...Done
+  Cell 8/21: ''...Done
+  Cell 9/21: ''...Done
+  Cell 10/21: ''...Done
+  Cell 11/21: ''...Done
+  Cell 12/21: ''...Done
+  Cell 13/21: ''...Done
+  Cell 14/21: ''...Done
+  Cell 15/21: ''...Done
+  Cell 16/21: ''...Done
+  Cell 17/21: ''...Done
+  Cell 18/21: ''...Done
+  Cell 19/21: ''...Done
+  Cell 20/21: ''...Done
+  Cell 21/21: ''...Done
+
+[1mpandoc [22m
+  to: html
+  output-file: 6_annotation.html
+  standalone: true
+  embed-resources: true
+  section-divs: true
+  html-math-method: mathjax
+  wrap: none
+  default-image-extension: png
+  toc: true
+  variables: {}
+  
+[1mmetadata[22m
+  document-css: false
+  link-citations: true
+  date-format: long
+  lang: en
+  engines:
+    - path: /home/marsua/minstallation/miniforge3/share/quarto/extension-subtrees/julia-engine/_extensions/julia-engine/julia-engine.js
+  title: Compartment annotation
+  author: Martín Suárez Álvarez
+  date: today
+  jupyter: kkik_parse
+  theme: minty
+  
+Output created: 6_annotation.html
+
+EXIT: 0
+Wed Nov 11 05:09:55 PM CET 2026

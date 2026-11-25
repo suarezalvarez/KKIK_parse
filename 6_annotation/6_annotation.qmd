@@ -54,8 +54,8 @@ Random settings / parameters:
 ```{python}
 step = "6_annotation"
 random_state = 275
-with open("config/annotation.yaml") as fh:
-    annotation = yaml.safe_load(fh)[compartment.lower()]
+with open(f"config/annotation/{compartment.lower()}.yaml") as fh:
+    annotation = yaml.safe_load(fh)
 res = annotation["resolution"]
 ```
 
@@ -74,7 +74,7 @@ adata = sc.read_h5ad(f"5_subclustering/outputs/{compartment}/files/sc.h5ad")
 
 # Assign cell types
 
-Clusters at resolution `{python} res` are mapped to `cell_type_3` (refined) with the dictionary in `config/annotation.yaml`. `cell_type_2` groups `cell_type_3` into general cell types (e.g. all blood endothelium as `Endothelial_cells`); if no grouping is defined, both levels are the same.
+Clusters at resolution `{python} res` are mapped to `cell_type_3` (refined) with the dictionary in `config/annotation/<compartment>.yaml`. `cell_type_2` groups `cell_type_3` into general cell types (e.g. all blood endothelium as `Endothelial_cells`); if no grouping is defined, both levels are the same.
 
 ```{python}
 adata.obs["cell_type_3"] = adata.obs[f"leiden_{res}"].astype(str).map(annotation["clusters"])
@@ -101,6 +101,55 @@ Cluster to cell type equivalence:
 ```{python}
 sc.pl.embedding(adata, basis="umap_harmony", color=f"leiden_{res}", legend_loc="on data")
 sc.pl.embedding(adata, basis="umap_harmony", color=["cell_type_2", "cell_type_3"])
+```
+
+## Annotation evidence
+
+Justification of each `cell_type_3` label, from `evidence` in `config/annotation/<compartment>.yaml`: the matching Human Gut Cell Atlas v1.0 cell type (`metadata/gca_annotation.xlsx`), the marker genes supporting the label (HGCA markers detected in the data plus cluster markers), and notes. Percentages are the fraction of cells with at least one count in the cell type.
+
+```{python}
+#| output: asis
+evidence = annotation.get("evidence", {})
+if evidence:
+    detected = (adata.layers["counts"] > 0) if "counts" in adata.layers else (adata.X > 0)
+    for ct, ev in evidence.items():
+        cells = (adata.obs["cell_type_3"] == ct).values
+        genes = [g for g in ev.get("markers", []) if g in adata.var_names]
+        pct = [
+            f"{g} {100 * detected[cells][:, adata.var_names.get_loc(g)].mean():.0f}%" for g in genes
+        ]
+        clusters = sorted(
+            adata.obs.loc[cells, f"leiden_{res}"].astype(str).unique(), key=int
+        )
+        print(f"\n**{ct}** (clusters {', '.join(clusters)}; {cells.sum()} cells)\n")
+        print(f"- HGCA: {ev.get('hgca', 'no equivalent')}")
+        if pct:
+            print(f"- Markers: {', '.join(pct)}")
+        if ev.get("note"):
+            print(f"- {ev['note'].strip()}")
+else:
+    print("No `evidence` defined for this compartment.")
+```
+
+```{python}
+if evidence:
+    markers = {
+        ct: [g for g in ev.get("markers", []) if g in adata.var_names]
+        for ct, ev in evidence.items()
+    }
+    markers = {ct: g for ct, g in markers.items() if g and ct in adata.obs["cell_type_3"].values}
+    adata.obs["cell_type_3"] = pd.Categorical(
+        adata.obs["cell_type_3"],
+        categories=[ct for ct in evidence if ct in adata.obs["cell_type_3"].values]
+        + sorted(set(adata.obs["cell_type_3"].dropna()) - set(evidence)),
+    )
+    sc.pl.dotplot(
+        adata,
+        var_names=markers,
+        groupby="cell_type_3",
+        standard_scale="var",
+        title="Annotation evidence markers",
+    )
 ```
 
 # Remove contamination and doublets
@@ -142,6 +191,84 @@ for level in ["cell_type_2", "cell_type_3"]:
 print("\n:::\n")
 ```
 
+# Human Gut Cell Atlas marker scores
+
+Module scores (`sc.tl.score_genes`, log-normalised expression) of the marker genes listed for each cell type in the Human Gut Cell Atlas v1.0 taxonomy (`metadata/gca_annotation.xlsx`, column `Markers`), for the HGCA lineages set in `hgca_lineages` in `config/annotation/<compartment>.yaml`: `{python} annotation.get("hgca_lineages", [])`. Only marker genes present in the data are used; cell types with no detected marker are skipped. Markers that are poorly captured by Parse (e.g. LEFTY1, ADH1C, AQP8 in colonocytes) give flat scores, so a missing signal is weaker evidence than a positive one.
+
+```{python}
+import re
+
+hgca_lineages = annotation.get("hgca_lineages", [])
+hgca_scores = pd.DataFrame(index=adata.obs_names)
+hgca_table = []
+if hgca_lineages:
+    hgca = pd.read_excel("metadata/gca_annotation.xlsx", header=1)
+    hgca = hgca[hgca["hgca_celltype_level1"].isin(hgca_lineages) & hgca["Markers"].notna()]
+    hgca["group"] = hgca["hgca_celltype_level2"].fillna(hgca["hgca_celltype_level1"])
+    for _, row in hgca.iterrows():
+        name = row["hgca_celltype_v1"]
+        tokens = list(dict.fromkeys(re.findall(r"[A-Za-z][A-Za-z0-9-]*", str(row["Markers"]))))
+        genes = [g for g in tokens if g in adata.var_names]
+        hgca_table.append(
+            {"group": row["group"], "cell_type": name, "markers": row["Markers"], "genes_used": ", ".join(genes)}
+        )
+        if not genes:
+            continue
+        sc.tl.score_genes(adata, genes, score_name="_hgca", random_state=random_state)
+        hgca_scores[name] = adata.obs.pop("_hgca")
+hgca_table = pd.DataFrame(hgca_table)
+hgca_table
+```
+
+Mean score per annotated cell type (scaled per HGCA cell type, 0 = lowest, 1 = highest group):
+
+```{python}
+if not hgca_scores.empty:
+    means = hgca_scores.groupby(adata.obs["cell_type_3"], observed=True).mean()
+    scaled = (means - means.min()) / (means.max() - means.min())
+    order = hgca_table.loc[hgca_table["cell_type"].isin(hgca_scores.columns), "cell_type"].tolist()
+    long = scaled.reset_index().melt(id_vars="cell_type_3", var_name="hgca_cell_type", value_name="scaled_score")
+    long["hgca_cell_type"] = pd.Categorical(long["hgca_cell_type"], categories=order[::-1])
+    (
+        gg.ggplot(long, gg.aes(x="cell_type_3", y="hgca_cell_type", fill="scaled_score"))
+        + gg.geom_tile()
+        + gg.scale_fill_cmap("magma")
+        + gg.theme_bw()
+        + gg.theme(axis_text_x=gg.element_text(rotation=90), figure_size=(7, 0.25 * len(order) + 2))
+        + gg.labs(x="", y="HGCA cell type")
+    ).show()
+```
+
+Score distributions per annotated cell type, one tab per HGCA group:
+
+```{python}
+#| output: asis
+if not hgca_scores.empty:
+    long = hgca_scores.assign(cell_type_3=adata.obs["cell_type_3"].values).melt(
+        id_vars="cell_type_3", var_name="hgca_cell_type", value_name="score"
+    )
+    print("::: {.panel-tabset}\n")
+    for group, types in hgca_table[hgca_table["cell_type"].isin(hgca_scores.columns)].groupby("group", sort=False)["cell_type"]:
+        print(f"\n## {group}\n")
+        sub = long[long["hgca_cell_type"].isin(types)].copy()
+        sub["hgca_cell_type"] = pd.Categorical(sub["hgca_cell_type"], categories=list(types))
+        nrow = -(-len(types) // 3)
+        (
+            gg.ggplot(sub, gg.aes(x="cell_type_3", y="score", fill="cell_type_3"))
+            + gg.geom_violin(scale="width", size=0.3)
+            + gg.geom_hline(yintercept=0, linetype="dashed", size=0.3)
+            + gg.facet_wrap("~hgca_cell_type", ncol=3, scales="free_y")
+            + gg.theme_bw()
+            + gg.theme(
+                axis_text_x=gg.element_text(rotation=90),
+                legend_position="none",
+                figure_size=(12, 3 * nrow + 1),
+            )
+            + gg.labs(x="", y="module score")
+        ).show()
+    print("\n:::\n")
+```
+
 # Composition
 
 ```{python}
@@ -164,6 +291,17 @@ print("\n:::\n")
 
 ```{python}
 sc.write(adata=adata, filename=f"{resdir}/sc.h5ad", ext="h5ad")
+```
+
+Subsets listed under `subcluster` in `config/annotation/<compartment>.yaml` (`cell_type_2` labels) are saved separately for subclustering in `5_subclustering`: `{python} annotation.get("subcluster", [])`
+
+```{python}
+for subset in annotation.get("subcluster", []):
+    sc.write(
+        adata=adata[adata.obs["cell_type_2"] == subset].copy(),
+        filename=f"{resdir}/{subset}.h5ad",
+        ext="h5ad",
+    )
 ```
 
 # Session info

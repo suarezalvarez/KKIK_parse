@@ -51,7 +51,7 @@ sc <- sc[, sc$qc_status == "pass"]
 names(assays(sc)) <- "counts"
 
 set.seed(123)
-sc <- scDblFinder(sc, clusters = T, samples = "sample")
+sc <- scDblFinder(sc, clusters = T, samples = "sample", dbr.sd = 1)
 
 metadata <- colData(sc) |> as.data.frame()
 save_meta <- metadata |>
@@ -59,6 +59,92 @@ save_meta <- metadata |>
   select(barcode, scDblFinder.score, scDblFinder.class)
 
 write_csv(save_meta, "0_QC/outputs/files/scDblFinder.csv")
+```
+
+# Inspect doublet scores
+
+Thresholds per sample are taken as the lowest score among cells called doublets. A bimodal distribution (singlets near 0, doublets near 1) indicates that doublets are well separated.
+
+```{r}
+dbl <- metadata |>
+  as_tibble() |>
+  select(sample, scDblFinder.score, scDblFinder.class)
+
+thresholds <- dbl |>
+  group_by(sample) |>
+  summarise(
+    n = n(),
+    pct_doublet = 100 * mean(scDblFinder.class == "doublet"),
+    threshold = min(scDblFinder.score[scDblFinder.class == "doublet"])
+  )
+
+thresholds |> arrange(n)
+```
+
+## All cells
+
+```{r}
+#| fig-width: 6
+#| fig-height: 4
+ggplot(dbl, aes(x = scDblFinder.score)) +
+  geom_histogram(bins = 100) +
+  theme_bw()
+```
+
+## Per sample
+
+```{r}
+#| fig-width: 16
+#| fig-height: 12
+dbl |>
+  mutate(sample = factor(sample, levels = thresholds$sample[order(thresholds$n)])) |>
+  ggplot(aes(x = scDblFinder.score)) +
+  geom_histogram(bins = 50) +
+  geom_vline(
+    data = thresholds |> mutate(sample = factor(sample, levels = sample[order(n)])),
+    aes(xintercept = threshold),
+    colour = "red"
+  ) +
+  facet_wrap(~sample, scales = "free_y", ncol = 6) +
+  theme_bw()
+```
+
+## Doublet rate vs number of cells per sample
+
+With the default expected doublet rate, the rate increases with the number of cells per sample (10x assumption). With `dbr.sd = 1` this dependence should be weaker.
+
+```{r}
+#| fig-width: 6
+#| fig-height: 4
+ggplot(thresholds, aes(x = n, y = pct_doublet)) +
+  geom_point() +
+  theme_bw() +
+  labs(
+    x = "cells per sample",
+    y = "% doublets",
+    subtitle = sprintf("Spearman rho = %.2f", cor(thresholds$n, thresholds$pct_doublet, method = "spearman"))
+  )
+```
+
+## Comparison with the previous run (default `dbr.sd`)
+
+```{r}
+#| fig-width: 5
+#| fig-height: 5
+previous_file <- "0_QC/outputs/files/scDblFinder_default_dbrsd.csv"
+if (file.exists(previous_file)) {
+  comparison <- read_csv(previous_file, show_col_types = FALSE) |>
+    inner_join(save_meta, by = "barcode", suffix = c(".previous", ".new"))
+  print(table(previous = comparison$scDblFinder.class.previous, new = comparison$scDblFinder.class.new))
+  ggplot(comparison, aes(x = scDblFinder.score.previous, y = scDblFinder.score.new)) +
+    geom_bin2d(bins = 100) +
+    scale_fill_viridis_c(trans = "log10") +
+    theme_bw() +
+    labs(subtitle = sprintf(
+      "Spearman rho = %.2f",
+      cor(comparison$scDblFinder.score.previous, comparison$scDblFinder.score.new, method = "spearman")
+    ))
+}
 ```
 
 # Session info

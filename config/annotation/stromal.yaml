@@ -1,0 +1,163 @@
+# stromal compartment: settings for 5_subclustering and 6_annotation
+# HGCA lineages scored in 6_annotation (metadata/gca_annotation.xlsx)
+hgca_lineages: ["Stromal", "Neurons"]
+# first-pass clusters removed before re-processing in 5_subclustering
+# rounds: round 1 removes first-pass clusters; round 2 removes clusters of the clustering
+# obtained after round 1 (contamination and doublets only separate once low-quality cells are gone)
+remove:
+  # round 1 at resolution 1.0 (was resolution 0.2, cluster 0) so that the enteric glia (cluster 8)
+  # are not removed with the low-quality cells; see 5_subclustering/removed_stromal.html
+  - resolution: 1.0
+    clusters: ["0", "1", "2", "3", "4", "5", "6", "7"] # low depth, no stromal identity (global clusters 0-2)
+    reasons:
+      "0": &lowq >-
+        Low quality: median ~450-650 counts (about half of the stromal clusters), 7-8% mitochondrial
+        reads (vs ~3%), fibroblast markers detected in only 50-65% of cells (vs 96-98%), top genes
+        are long, nuclear or stress transcripts (TALAM1, NEAT1, FN1, UACA, DST, MIR100HG) and
+        26-43% of cells come from KS2107_T3. Re-clustering these cells and a classifier trained on
+        the annotated stromal cells (5_subclustering/removed_stromal.html) recover no annotated
+        stromal program. Cluster 8 (enteric glia: NRXN1, CDH19, KIRREL3, XKR4, SCN7A) is kept.
+      "1": *lowq
+      "2": *lowq
+      "3": *lowq
+      "4": *lowq
+      "5": *lowq
+      "6": *lowq
+      "7": *lowq
+  # round 2: clusters of the re-processing after round 1 (enteric glia are cluster 13 and are kept)
+  - resolution: 1.0
+    clusters: ["0", "3", "9"] # low quality kept with the glia; endothelial + fibroblast doublets; immune contamination
+    reasons:
+      "0": >-
+        Low quality: the low-depth cells kept together with the glia in round 1 (cluster 8). Median
+        ~450 counts, 7% mitochondrial reads, fibroblast markers in only 50% of cells, top genes FN1,
+        NEAT1, UACA, DST, SERPINE1; 80% of the cells were removed in the previous round 1.
+      "3": >-
+        Endothelial + fibroblast doublets: 95% of cells carry both an endothelial gene
+        (PECAM1/VWF/PLVAP/ERG/CDH5) and a fibroblast-specific gene (PDGFRA/DCN/ADAMDEC1/LUM/C7/CFD),
+        each program at the level of real endothelial cells or fibroblasts (PECAM1 76%, PDGFRA 74%,
+        ADAMDEC1 64%), ~2x the median counts (~2,300), 91% scDblFinder doublets, 18 samples.
+      "9": >-
+        Immune contamination / doublets: PTPRC in 79% of cells and T cell genes (SKAP1, STAT4, FYN)
+        in stromal cells, median ~2,000 counts (vs ~1,200), 92% scDblFinder doublets.
+# annotation (6_annotation) of the clusters after round 2: clusters -> cell_type_3,
+# cell_type_2 groups cell_type_3. Names follow the Human Gut Cell Atlas v1.0 taxonomy
+# (metadata/gca_annotation.xlsx); justification per cell type under `evidence`.
+# resolution 1.2: the lowest at which lymphatic endothelium and glia both form their own cluster
+# (at 1.0 lymphatic cells merge into the low-depth capillary cluster)
+resolution: 1.2
+clusters:
+  "0": "Capillary_endothelium" # same program as 3 at lower depth
+  "1": "Venous_endothelium"
+  "2": "Arteriolar_endothelium" # SEMA3G, EFNB2, IGFBP3, HEY1
+  "3": "Capillary_endothelium"
+  "4": "Pericytes"
+  "5": "Lamina_propria_fibroblasts" # same program as 7 at lower depth
+  "6": "Fibroblasts_ECM_high"
+  "7": "Lamina_propria_fibroblasts"
+  "8": "Lamina_propria_fibroblasts_NRG1"
+  "9": "Crypt_support_fibroblasts"
+  "10": "Subepithelial_fibroblasts"
+  "11": "Smooth_muscle_cells"
+  "12": "Lymphatic_endothelium"
+  "13": "Glia" # rescued from the round 1 low-quality cells
+cell_type_2:
+  Arteriolar_endothelium: "Endothelial_cells"
+  Capillary_endothelium: "Endothelial_cells"
+  Venous_endothelium: "Endothelial_cells"
+  Lamina_propria_fibroblasts: "Fibroblasts"
+  Lamina_propria_fibroblasts_NRG1: "Fibroblasts"
+  Subepithelial_fibroblasts: "Fibroblasts"
+  Crypt_support_fibroblasts: "Fibroblasts"
+  Fibroblasts_ECM_high: "Fibroblasts"
+# justification of each cell_type_3 label, printed with detection % in 6_annotation
+evidence:
+  Capillary_endothelium:
+    hgca: "Capillary Endothelial (CD36, CLDN5, RAMP2, FLT1, IGFBP7); Post Arteriole Capillary (RGCC, FCN3)"
+    markers: ["PECAM1", "PLVAP", "CD36", "FLT1", "RGCC", "CD34"]
+    note: >-
+      Pan-endothelial PECAM1/PLVAP with capillary CD36, FLT1 and RGCC; no venular genes. Cluster 0
+      has the same program at lower depth (median ~740 vs ~1,240 counts, 23% doublets) and is
+      merged with cluster 3.
+  Arteriolar_endothelium:
+    hgca: "Arteriolar Endothelial (PLVAP, TM4SF1, SEMA3G, MGP, IGFBP4)"
+    markers: ["PECAM1", "SEMA3G", "EFNB2", "IGFBP3", "HEY1", "GJA4", "DLL4", "FBLN5", "MECOM"]
+    note: >-
+      The only endothelial cluster with SEMA3G (24% vs at most 4% in the other endothelial
+      clusters), with the highest arterial genes EFNB2 (48%), IGFBP3 (30%), HEY1, GJA4, DLL4 and
+      FBLN5, and no venular SELP/ACKR1. Called capillary in the previous annotation, when it did
+      not form its own cluster. Arterial genes are sparse at this depth, so the label is coarse
+      (arterioles rather than arteries).
+  Venous_endothelium:
+    hgca: "Venular Endothelial (ACKR1, VWF, SELP, MADCAM1, ADGRG6)"
+    markers: ["PECAM1", "VWF", "SELP", "ACKR1", "MADCAM1"]
+    note: >-
+      The only endothelial cluster with SELP, ACKR1 and MADCAM1 (post-capillary venules, the
+      site of leukocyte entry).
+  Lymphatic_endothelium:
+    hgca: "Lymphatic Endothelial (LYVE1, PROX1, MMRN1, MRC1)"
+    markers: ["PROX1", "MMRN1", "LYVE1", "CCL21", "RELN"]
+    note: >-
+      PROX1, MMRN1, LYVE1 and CCL21. Lymph node sinus subtypes (medullary, floor, ceiling) are not
+      expected in mucosal biopsies.
+  Pericytes:
+    hgca: "Pericytes (RGS5, PDGFRB, NOTCH3, MCAM, CSPG4)"
+    markers: ["RGS5", "NOTCH3", "ACTA2", "MYH11"]
+    note: >-
+      RGS5 and NOTCH3, with some contractile genes (ACTA2, MYH11) but less than smooth muscle.
+      Pericyte subtypes (angiogenic HIGD1B, contractile RERGL) are not detected.
+  Smooth_muscle_cells:
+    hgca: "Smooth Muscle Cells (DES, TAGLN, MYH11, ACTG2)"
+    markers: ["MYH11", "MYOCD", "ACTA2", "TAGLN", "ACTG2", "DES"]
+    note: >-
+      MYH11, MYOCD, ACTA2, TAGLN and ACTG2. DES is nearly absent, consistent with muscularis
+      mucosae in biopsies rather than muscularis propria.
+  Lamina_propria_fibroblasts:
+    hgca: "Lamina propria Fibroblasts (S1) (ADAMDEC1, ABCA8, FABP4)"
+    markers: ["ADAMDEC1", "ABCA8", "LAMA2", "ADAM28", "CXCL14"]
+    note: >-
+      ADAMDEC1 and ABCA8 (FABP4 not detected), with LAMA2 and ADAM28. Cluster 5 has the same
+      program at lower depth (median ~800 vs ~1,310 counts) and is merged with cluster 7.
+  Lamina_propria_fibroblasts_NRG1:
+    hgca: "Lamina propria Fibroblasts (S1), with part of the Subepithelial (S2) program"
+    markers: ["ADAMDEC1", "ABCA8", "LAMA2", "NRG1", "SOX6", "F3", "POSTN"]
+    note: >-
+      S1 program (ADAMDEC1, ABCA8, LAMA2) together with NRG1 and about half the S2 level of SOX6,
+      F3 and POSTN. Its nearest neighbours are lamina propria fibroblasts, not
+      subepithelial fibroblasts, so it is kept as an NRG1+ S1 state and not as Crypt Top
+      Fibroblasts (S2B). It may be fibroblasts positioned between the lamina propria and the
+      epithelium (testable in Xenium: ADAMDEC1 vs SOX6/F3 relative to the crypts).
+  Subepithelial_fibroblasts:
+    hgca: "Subepithelial Fibroblasts (S2) (PDGFRA, BMP4, F3, NPY, CD34, TRPA1, SOX6, WNT5A, POSTN)"
+    markers: ["PDGFRA", "SOX6", "F3", "POSTN", "NRG1", "TRPA1", "WNT5B", "BMP4", "VSTM2A"]
+    note: >-
+      PDGFRA-high with SOX6, F3, POSTN, TRPA1, WNT5B, BMP4 and basement membrane collagens
+      (COL4A5, COL4A6). Includes the only VSTM2A signal (Crypt Bottom S2A), so it is kept at the
+      parent S2 level rather than split into S2A/S2B. A well separated cluster (95% of nearest
+      neighbours within the cluster).
+  Crypt_support_fibroblasts:
+    hgca: "Submucosal Fibroblasts (Crypt Support/Trophocytes/S3) (GREM1, C7, OLFM4, PTGS2, THY1, SEMA3A, GLI1)"
+    markers: ["GREM1", "C7", "RSPO3", "C3", "SFRP2", "SFRP1", "OGN", "IGF1", "CXCL12", "CCL19", "CCL21"]
+    note: >-
+      Only GREM1 (40%) and C7 (16%) of the HGCA set are enriched; OLFM4, PTGS2, GLI1, THY1 and
+      SEMA3A are not specific to this cluster in our data. The label rests on the stem cell niche
+      program of crypt support cells: BMP antagonist GREM1, RSPO3, SFRP1/2, plus C3, OGN, IGF1 and
+      CXCL12. Named with the HGCA synonym "crypt support" rather than "submucosal", since biopsies
+      contain little submucosa. Not fibroblastic reticular cells: CCL19, CCL21 and CXCL13 are
+      detected in only 2-4% of cells.
+  Fibroblasts_ECM_high:
+    hgca: "no equivalent"
+    markers: ["COL1A1", "COL3A1", "COL12A1", "TNC", "PDPN", "TIMP1", "MMP3", "CHI3L1"]
+    note: >-
+      Highest extracellular matrix program of the fibroblasts (COL1A1, COL12A1, TNC), with PDPN,
+      TIMP1 and slightly more MMP3 and CHI3L1, but without the inflammatory fibroblast genes
+      (IL11, IL6, CXCL5) and with an inflamed fraction close to the compartment average.
+  Glia:
+    hgca: "Glia (NRXN1, S100B, SOX10, CDH19, CRYAB, PLP1, SPP1, FXYD1)"
+    markers: ["NRXN1", "CDH19", "SOX10", "PLP1", "S100B", "CRYAB", "KIRREL3", "XKR4", "SCN7A"]
+    note: >-
+      Enteric glia: NRXN1, CDH19, SOX10, PLP1 and S100B, with KIRREL3, XKR4 and SCN7A, and no
+      neuronal genes (ELAVL4, SNAP25). Rescued from the round 1 low-quality cells, where they
+      formed a separate cluster with good QC (~950 counts, 3% mitochondrial reads) from 22 samples
+      (5_subclustering/removed_stromal.html). Kept at the HGCA level 2 name: mucosal or ganglionic
+      subtypes (RELN/MBP/PLLP, APOE/FRZB) are too sparse to split ~200 cells.

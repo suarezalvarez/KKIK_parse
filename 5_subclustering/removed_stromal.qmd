@@ -1,0 +1,390 @@
+---
+title: "Removed stromal cells: re-clustering and recovery check"
+author: "Martín Suárez Álvarez"
+date: today
+format:
+    html:
+        embed-resources: true
+        code-fold: true
+        theme: minty
+        toc: true
+jupyter: kkik_parse
+---
+
+# Pre
+
+In `5_subclustering`, round 1 of the stromal removal (`config/annotation/stromal.yaml`) dropped one cluster as low quality, about 47k cells. This report re-clusters those cells on their own and checks whether any part of them carries the program of an annotated stromal cell type (`6_annotation`) and could be recovered.
+
+The round 2 cells (immune contamination and endothelial–fibroblast doublets, 749 cells) are not included. `iaf_check.qmd` already characterised them.
+
+It uses two approaches against the annotated stromal object:
+
+1. **Classifier.** A logistic regression trained on the annotated cells (`cell_type_3`, stromal HVGs). The removed cells are shallower, so the classifier is also tested on held-out annotated cells downsampled to the depth of the removed cells. That test sets the probability threshold for a confident call.
+2. **Module scores.** One score per annotated cell type, built from that type's top markers in the annotated object.
+
+Both objects are re-normalised to 10,000 counts per cell. Step 5 normalises each object to its own median depth, which would differ between the kept and removed cells.
+
+Render from the project root:
+
+```bash
+quarto render 5_subclustering/removed_stromal.qmd
+```
+
+```{python}
+import scanpy as sc
+import pandas as pd
+import numpy as np
+import os
+import matplotlib.pyplot as plt
+import matplotlib.colors as mcolors
+import harmonypy as hm
+import plotnine as gg
+import yaml
+import session_info
+from sklearn.linear_model import LogisticRegression
+from sklearn.model_selection import train_test_split
+from sklearn.preprocessing import StandardScaler
+```
+
+```{python}
+plt.rcParams["font.sans-serif"] = "Nimbus sans"
+palette = [mcolors.to_hex(c) for c in plt.cm.tab20.colors + plt.cm.tab20b.colors]
+theme = gg.theme_bw() + gg.theme(text=gg.element_text(family="Nimbus sans"))
+random_state = 275
+n_pcs = 30
+min_dist = 0.8
+spread = 1.0
+resolutions = [0.2, 0.4, 0.6, 0.8]
+summary_res = 0.4
+n_markers = 25
+target_accuracy = 0.9
+lineage_markers = [
+    "COL1A1", "COL3A1", "PDGFRA", "DCN", "ADAMDEC1",  # fibroblasts
+    "PECAM1", "VWF", "PLVAP",  # endothelium
+    "RGS5", "ACTA2", "DES", "MYH11",  # mural / smooth muscle
+    "PTPRC", "CD3E", "EPCAM", "KRT8",  # other compartments
+]
+resdir = "5_subclustering/outputs/Stromal/files"
+with open("config/annotation/stromal.yaml") as fh:
+    settings = yaml.safe_load(fh)
+r1 = settings["remove"][0]
+```
+
+```{python}
+def process(adata, resolutions, markers=False):
+    adata.X = adata.layers["counts"].copy()
+    sc.pp.normalize_total(adata, target_sum=None)
+    adata.uns.pop("log1p", None)
+    sc.pp.log1p(adata)
+    adata.layers["lognorm"] = adata.X.copy()
+    sc.pp.highly_variable_genes(adata, layer="lognorm", batch_key="sample")
+    sc.pp.pca(adata, mask_var="highly_variable", random_state=random_state)
+    harmony_out = hm.run_harmony(adata.obsm["X_pca"][:, :n_pcs], adata.obs, "sample", random_state=random_state)
+    adata.obsm["X_pca_harmony"] = harmony_out.Z_corr
+    sc.pp.neighbors(adata, use_rep="X_pca_harmony", random_state=random_state, key_added="nn_harmony")
+    sc.tl.umap(adata, random_state=random_state, neighbors_key="nn_harmony", key_added="umap_harmony", min_dist=min_dist, spread=spread)
+    for res in resolutions:
+        sc.tl.leiden(
+            adata, flavor="igraph", n_iterations=2, neighbors_key="nn_harmony",
+            resolution=res, key_added=f"leiden_{res}", random_state=random_state,
+        )
+        if markers:
+            sc.tl.rank_genes_groups(adata, groupby=f"leiden_{res}", method="wilcoxon", use_raw=False, key_added=f"markers_{res}")
+    return adata
+
+
+def reset(adata):
+    adata.obs = adata.obs.drop(columns=[c for c in adata.obs.columns if c.startswith(("leiden_0", "leiden_1"))])
+    for key in list(adata.uns):
+        if key not in ["sample_colors"]:
+            del adata.uns[key]
+    adata.obsm.clear()
+    adata.obsp.clear()
+    adata.varm.clear()
+    return adata
+
+
+def fixed_norm(adata):
+    """Counts normalised to 10,000 per cell and log1p, as a new AnnData."""
+    out = sc.AnnData(X=adata.layers["counts"].astype(np.float32), obs=adata.obs.copy(), var=pd.DataFrame(index=adata.var_names))
+    sc.pp.normalize_total(out, target_sum=1e4)
+    sc.pp.log1p(out)
+    return out
+
+
+def dense(x):
+    return x.toarray() if hasattr(x, "toarray") else np.asarray(x)
+```
+
+# Rebuild the removed cells
+
+Round 1 of `5_subclustering` is repeated with the same code and seed. The removed cells are those of cluster(s) `{python} r1["clusters"]` at resolution `{python} r1["resolution"]`.
+
+```{python}
+full = sc.read_h5ad("4_annotation/outputs/files/Stromal.h5ad")
+doublets = pd.read_csv("0_QC/outputs/files/scDblFinder.csv", index_col="barcode")
+full.obs = full.obs.drop(columns=doublets.columns, errors="ignore").join(doublets)
+full_umap = full.obsm["umap_harmony"].copy()
+full.obs["leiden_global"] = full.obs["leiden_1.0"]
+full = reset(full)
+full = process(full, [r1["resolution"]])
+removed_r1 = full.obs[f"leiden_{r1['resolution']}"].isin([str(c) for c in r1["clusters"]])
+
+final = sc.read_h5ad("6_annotation/outputs/Stromal/files/sc.h5ad")
+pd.Series({
+    "global stromal cells": full.n_obs,
+    "removed in round 1": int(removed_r1.sum()),
+    "annotated cells among round 1 removed (should be 0)": int(full.obs_names[removed_r1].isin(final.obs_names).sum()),
+}).to_frame("n")
+```
+
+# Re-cluster the removed cells
+
+```{python}
+rem = reset(full[removed_r1].copy())
+full_umap_rem = full_umap[removed_r1.values]
+del full
+rem = process(rem, resolutions, markers=True)
+rem.obsm["umap_global"] = full_umap_rem
+```
+
+```{python}
+sc.pl.embedding(rem, basis="umap_harmony", color=["sample", "condition", "leiden_global"], size=3)
+sc.pl.embedding(rem, basis="umap_harmony", color=["log1p_total_counts", "log1p_n_genes_by_counts", "pct_counts_mt", "scDblFinder.score"], cmap="magma", size=3)
+sc.pl.embedding(rem, basis="umap_harmony", color=lineage_markers, layer="lognorm", cmap="magma", size=3, ncols=4, sort_order=True)
+```
+
+```{python}
+#| output: asis
+print("::: {.panel-tabset}\n")
+for res in resolutions:
+    print(f"\n## {res}\n")
+    sc.pl.embedding(rem, basis="umap_harmony", color=f"leiden_{res}", legend_loc="on data", size=3)
+    sc.pl.rank_genes_groups_dotplot(rem, key=f"markers_{res}", n_genes=5)
+    sc.pl.dotplot(rem, var_names=lineage_markers, groupby=f"leiden_{res}", layer="lognorm", title=f"Lineage markers, leiden {res}")
+    sc.pl.violin(rem, ["log1p_total_counts", "log1p_n_genes_by_counts", "pct_counts_mt", "scDblFinder.score"], groupby=f"leiden_{res}", rotation=90, size=0, dodge=False)
+print("\n:::\n")
+```
+
+# Classifier trained on the annotated cells
+
+```{python}
+genes = final.var_names[final.var["highly_variable"]].intersection(rem.var_names)
+ref_n = fixed_norm(final[:, genes])
+rem_n = fixed_norm(rem[:, genes])
+y = final.obs["cell_type_3"].astype(str).values
+idx_train, idx_test = train_test_split(np.arange(final.n_obs), test_size=0.2, stratify=y, random_state=random_state)
+
+scaler = StandardScaler().fit(dense(ref_n.X[idx_train]))
+def prep(x):
+    return np.clip(scaler.transform(dense(x)), -10, 10)
+
+clf = LogisticRegression(C=0.1, max_iter=1000, random_state=random_state)
+clf.fit(prep(ref_n.X[idx_train]), y[idx_train])
+```
+
+Held-out annotated cells are downsampled so that their depth follows the distribution of the removed cells. Each cell is downsampled to a depth drawn from the removed cells, or left as it is when it is already shallower.
+
+```{python}
+rng = np.random.default_rng(random_state)
+test = final[idx_test]
+test_counts = sc.AnnData(X=test.layers["counts"].astype(np.int64),obs=test.obs[["cell_type_3"]].copy(), var=pd.DataFrame(index=final.var_names))
+own = np.asarray(test_counts.X.sum(axis=1)).ravel()
+target = np.minimum(own, rng.choice(rem.obs["total_counts"].values, size=len(own))).astype(int)
+test_down = sc.pp.downsample_counts(test_counts, counts_per_cell=target, random_state=random_state, copy=True)
+test_down.layers["counts"] = test_down.X.copy()
+test_down_n = fixed_norm(test_down[:, genes])
+
+def predict(x):
+    p = clf.predict_proba(prep(x))
+    return pd.DataFrame(p, columns=clf.classes_)
+
+p_test = predict(ref_n.X[idx_test])
+p_down = predict(test_down_n.X)
+p_rem = predict(rem_n.X)
+
+pd.DataFrame({
+    "median counts": [np.median(own), np.median(target), rem.obs["total_counts"].median()],
+    "accuracy": [np.mean(p_test.idxmax(axis=1).values == y[idx_test]), np.mean(p_down.idxmax(axis=1).values == y[idx_test]), np.nan],
+    "median max probability": [p_test.max(axis=1).median(), p_down.max(axis=1).median(), p_rem.max(axis=1).median()],
+}, index=["held-out annotated cells", "held-out, downsampled", "removed cells"]).round(3)
+```
+
+Accuracy as a function of the probability threshold, on the downsampled held-out cells. The threshold is the lowest one that reaches `{python} target_accuracy` accuracy.
+
+```{python}
+thresholds = np.round(np.arange(0.3, 1.0, 0.05), 2)
+correct = p_down.idxmax(axis=1).values == y[idx_test]
+calib = pd.DataFrame([
+    {"threshold": t, "accuracy": correct[p_down.max(axis=1).values >= t].mean(), "pct_called": 100 * (p_down.max(axis=1).values >= t).mean(),
+     "pct_removed_called": 100 * (p_rem.max(axis=1).values >= t).mean()}
+    for t in thresholds
+])
+ok = calib.loc[calib["accuracy"] >= target_accuracy, "threshold"]
+threshold = float(ok.min()) if len(ok) else 0.95
+print(f"threshold: {threshold}")
+(
+    gg.ggplot(calib.melt(id_vars="threshold"), gg.aes("threshold", "value", color="variable"))
+    + gg.geom_line() + gg.geom_point()
+    + gg.facet_wrap("~variable", scales="free_y")
+    + gg.geom_vline(xintercept=threshold, linetype="dashed")
+    + gg.scale_color_manual(palette)
+    + theme + gg.theme(figure_size=(10, 3), legend_position="none")
+)
+```
+
+Per-type accuracy of the downsampled held-out cells at the threshold:
+
+```{python}
+called = p_down.max(axis=1).values >= threshold
+per_type = pd.DataFrame({"type": y[idx_test], "called": called, "correct": correct})
+per_type.groupby("type").apply(
+    lambda d: pd.Series({
+        "cells": len(d),
+        "pct_called": round(100 * d["called"].mean(), 1),
+        "accuracy_called": round(100 * d.loc[d["called"], "correct"].mean(), 1) if d["called"].any() else np.nan,
+    }),
+    include_groups=False,
+)
+```
+
+Predictions for the removed cells:
+
+```{python}
+rem.obs["predicted"] = p_rem.idxmax(axis=1).values
+rem.obs["max_prob"] = p_rem.max(axis=1).values
+rem.obs["predicted_confident"] = np.where(rem.obs["max_prob"] >= threshold, rem.obs["predicted"], "Unassigned")
+rem.obs["predicted_confident"] = rem.obs["predicted_confident"].astype("category")
+rem.obs["predicted_confident"].value_counts().to_frame("cells").assign(pct=lambda d: (100 * d["cells"] / rem.n_obs).round(2))
+```
+
+```{python}
+types = list(clf.classes_) + ["Unassigned"]
+rem.obs["predicted_confident"] = rem.obs["predicted_confident"].cat.set_categories(types)
+rem.uns["predicted_confident_colors"] = palette[: len(types) - 1] + ["#d9d9d9"]
+sc.pl.embedding(rem, basis="umap_harmony", color=["predicted_confident", "max_prob"], size=3, cmap="viridis")
+sc.pl.embedding(rem, basis="umap_global", color=["predicted_confident"], size=3, title="Global stromal UMAP (4_annotation)")
+```
+
+# Module scores of the annotated cell types
+
+Top `{python} n_markers` markers per `cell_type_3` in the annotated object (wilcoxon, adjusted p < 0.05, log fold change > 1), scored on the removed cells.
+
+```{python}
+ref_all = fixed_norm(final)
+sc.tl.rank_genes_groups(ref_all, groupby="cell_type_3", method="wilcoxon", use_raw=False, key_added="ct3")
+mk = sc.get.rank_genes_groups_df(ref_all, group=None, key="ct3")
+mk = mk[(mk["pvals_adj"] < 0.05) & (mk["logfoldchanges"] > 1)].groupby("group", observed=True).head(n_markers)
+marker_sets = mk.groupby("group", observed=True)["names"].apply(list).to_dict()
+pd.Series({k: ", ".join(v[:10]) + " ..." for k, v in marker_sets.items()}).to_frame("top markers")
+```
+
+```{python}
+rem_all = fixed_norm(rem)
+for ct, gl in marker_sets.items():
+    sc.tl.score_genes(rem_all, gl, score_name=f"score_{ct}", random_state=random_state)
+    rem.obs[f"score_{ct}"] = rem_all.obs[f"score_{ct}"].values
+score_cols = [f"score_{ct}" for ct in marker_sets]
+sc.pl.embedding(rem, basis="umap_harmony", color=score_cols, cmap="magma", size=3, ncols=4, vmin=0)
+```
+
+Mean score per removed cluster (resolution `{python} summary_res`):
+
+```{python}
+key = f"leiden_{summary_res}"
+mean_scores = rem.obs.groupby(key, observed=True)[score_cols].mean()
+mean_scores.columns = [c.removeprefix("score_") for c in score_cols]
+long = mean_scores.reset_index().melt(id_vars=key, var_name="cell_type_3", value_name="score")
+long["label"] = long["score"].round(2).astype(str)
+(
+    gg.ggplot(long, gg.aes("cell_type_3", key, fill="score"))
+    + gg.geom_tile()
+    + gg.geom_text(gg.aes(label="label"), size=7)
+    + gg.scale_fill_gradient2(low=palette[0], mid="white", high=palette[6], midpoint=0)
+    + theme + gg.theme(axis_text_x=gg.element_text(rotation=45, ha="right"), figure_size=(8, 6))
+    + gg.labs(x="", y=f"removed cluster (leiden {summary_res})")
+)
+```
+
+# Summary per removed cluster
+
+For each removed cluster: size, QC, sample concentration, detection of lineage markers, and the classifier calls.
+
+```{python}
+counts = rem[:, lineage_markers].layers["counts"]
+det = pd.DataFrame(dense(counts) > 0, columns=lineage_markers, index=rem.obs_names)
+groups = {
+    "fibroblast": ["COL1A1", "COL3A1", "PDGFRA", "DCN"],
+    "endothelial": ["PECAM1", "VWF", "PLVAP"],
+    "mural": ["RGS5", "ACTA2", "MYH11"],
+    "immune": ["PTPRC", "CD3E"],
+    "epithelial": ["EPCAM", "KRT8"],
+}
+for g, gl in groups.items():
+    rem.obs[f"det_{g}"] = det[gl].any(axis=1).values
+
+def top_sample(s):
+    vc = s.value_counts(normalize=True)
+    return f"{vc.index[0]} ({100 * vc.iloc[0]:.0f}%)"
+
+def top_call(s):
+    vc = s[s != "Unassigned"].value_counts()
+    return f"{vc.index[0]} ({100 * vc.iloc[0] / len(s):.0f}%)" if len(vc) else "-"
+
+summary = rem.obs.groupby(key, observed=True).agg(
+    cells=("total_counts", "size"),
+    median_counts=("total_counts", "median"),
+    median_genes=("n_genes_by_counts", "median"),
+    median_pct_mt=("pct_counts_mt", "median"),
+    pct_doublets=("scDblFinder.class", lambda s: 100 * (s == "doublet").mean()),
+    top_sample=("sample", top_sample),
+    **{f"pct_{g}": (f"det_{g}", lambda s: 100 * s.mean()) for g in groups},
+    pct_confident=("predicted_confident", lambda s: 100 * (s != "Unassigned").mean()),
+    top_call=("predicted_confident", top_call),
+    top_markers=(key, lambda s: ""),
+).round(1)
+top_genes = sc.get.rank_genes_groups_df(rem, group=None, key=f"markers_{summary_res}")
+summary["top_markers"] = [", ".join(top_genes.loc[top_genes["group"] == cl, "names"].head(8)) for cl in summary.index]
+summary
+```
+
+Reference values in the annotated object:
+
+```{python}
+final_det = pd.DataFrame(dense(final[:, lineage_markers].layers["counts"]) > 0, columns=lineage_markers, index=final.obs_names)
+ref_summary = final.obs.groupby("cell_type_3", observed=True).agg(
+    cells=("total_counts", "size"), median_counts=("total_counts", "median"), median_genes=("n_genes_by_counts", "median"),
+    median_pct_mt=("pct_counts_mt", "median"), pct_doublets=("scDblFinder.class", lambda s: 100 * (s == "doublet").mean()),
+)
+for g, gl in groups.items():
+    ref_summary[f"pct_{g}"] = final_det[gl].any(axis=1).groupby(final.obs["cell_type_3"], observed=True).mean() * 100
+ref_summary.round(1)
+```
+
+Composition of the removed clusters by sample:
+
+```{python}
+comp = rem.obs.groupby([key, "sample"], observed=True).size().rename("cells").reset_index()
+(
+    gg.ggplot(comp, gg.aes(key, "cells", fill="sample"))
+    + gg.geom_col(position="fill")
+    + gg.scale_fill_manual(palette)
+    + theme + gg.theme(figure_size=(9, 4))
+    + gg.labs(y="fraction of cells", x=f"removed cluster (leiden {summary_res})")
+)
+```
+
+# Save
+
+```{python}
+rem.obs[["sample", "condition", "total_counts", "n_genes_by_counts", "pct_counts_mt", "scDblFinder.class"] + [f"leiden_{r}" for r in resolutions]
+        + ["predicted", "max_prob", "predicted_confident"] + score_cols].to_csv(f"{resdir}/removed_round1_predictions.csv")
+sc.write(adata=rem, filename=f"{resdir}/removed_round1.h5ad", ext="h5ad")
+summary.to_csv(f"{resdir}/removed_round1_summary.csv")
+```
+
+# Session info
+
+```{python}
+session_info.show(std_lib=True, dependencies=True)
+```

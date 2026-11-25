@@ -1,0 +1,65 @@
+# epithelial compartment: settings for 5_subclustering and 6_annotation
+# HGCA lineages scored in 6_annotation (metadata/gca_annotation.xlsx)
+hgca_lineages: ["Epithelial"]
+# first-pass clusters removed before re-processing in 5_subclustering
+remove:
+  resolution: 0.6
+  clusters: ["0", "1", "10", "11", "12"] # low quality; stromal and immune contamination
+  reasons:
+    "0": >-
+      Low quality: lowest median counts of the compartment (~720 vs 1,500-2,100 in epithelial
+      clusters), no epithelial program, and top genes are ambient or long nuclear transcripts
+      (TALAM1, FN1, COL1A2, UACA), as in the low-quality clusters of the other compartments.
+    "1": >-
+      Low quality: median ~880 counts, no epithelial program, top genes are ambient or nuclear
+      transcripts (TALAM1, FN1, SERPINE1, COL1A2); 29% of cells called doublets.
+    "10": >-
+      Low quality: median ~1,000 counts, ambient and nuclear transcripts (TALAM1, FN1, 7SK)
+      on top of a weak regenerative signal (LAMA3, PLAUR).
+    "11": >-
+      Stromal contamination / doublets: fibroblast genes (COL3A1, ADAMDEC1, LAMA4, RBMS3) in
+      epithelial cells and 61% of cells called doublets by scDblFinder (4-29% in the other clusters).
+    "12": >-
+      Immune contamination / doublets: T cell genes (PTPRC, SKAP1, STAT4, FYN) in epithelial cells,
+      the highest median counts of the compartment (~2,200) and 74% of cells called doublets.
+# provisional labels of the first-pass clusters (before removal), kept as first_pass_label
+first_pass:
+  resolution: 0.6
+  clusters:
+    "0": "Low_quality"
+    "1": "Low_quality"
+    "2": "Stem_TA" # OLFM4, SLC12A2, CFTR
+    "3": "Stress_IEG_high" # FOSB/NR4A1/JUN, no specific lineage
+    "4": "Colonocytes" # 46 cells, low counts, nuclear transcripts (XACT, PRKG1)
+    "5": "Goblet_cells" # MUC2, FCGBP, CLCA1, TFF3
+    "6": "Colonocytes" # CEACAM7, SLC26A3, KRT20, FABP1
+    "7": "Unresolved" # CD55/MUC13/MYO1E, 53 cells; shares markers with 9
+    "8": "Enteroendocrine_cells" # CHGA, PAM, CPE
+    "9": "Regenerative_epithelium" # LAMA3/LAMB3/LAMC2, CD55, MUC4, GPRC5A; 74% inflamed
+    "10": "Low_quality"
+    "11": "Stromal_contamination" # COL3A1/ADAMDEC1, 61% doublets
+    "12": "Immune_contamination" # PTPRC/T cell genes, 74% doublets
+    "13": "BEST4_colonocytes" # BEST4, CA7
+# annotation (6_annotation) of the re-processed clusters: clusters -> cell_type_3,
+# cell_type_2 groups cell_type_3. Names follow the Human Gut Cell Atlas v1.0 taxonomy
+# (metadata/gca_annotation.xlsx) where the data support it.
+resolution: 0.4
+clusters:
+  "0": "Goblet_cells" # MUC2, CLCA1, TFF3, FCGBP, ITLN1; HGCA Goblet Cells
+  "1": "Stem_TA" # LGR5 (11%), SMOC2, OLFM4, SLC12A2; HGCA ISC / TA
+  "2": "Lower_crypt_colonocytes" # OLFM4, PARD6B, EDN1, low maturation genes; HGCA Lower Crypt Colonocytes (CL early colonocyte)
+  "3": "Unresolved" # 33 cells, MUC13, XACT, no clear identity
+  "4": "Crypt_top_colonocytes" # CEACAM5, SLC26A3, CEACAM7, FABP1; HGCA Crypt Top Colonocytes
+  "5": "Crypt_top_colonocytes" # weaker colonocyte program + long nuclear transcripts (XACT, PRKG1); merged with 4
+  "6": "Stress_IEG_high" # FOSB, FOS, SQSTM1, CD55; no lineage program
+  "7": "Enteroendocrine_cells" # CHGA, TPH1 (EC), PYY/GCG (L); too few cells to split
+  "8": "Colonocytes_inflamed" # DUOX2, NOS2, SLC6A14, LCN2, PI3; not M cells (SOX8 0%)
+  "9": "BEST4_colonocytes" # BEST4, OTOP2, CA7, SPIB; HGCA BEST4 Colonocytes
+cell_type_2:
+  Lower_crypt_colonocytes: "Colonocytes"
+  Crypt_top_colonocytes: "Colonocytes"
+  Colonocytes_inflamed: "Colonocytes"
+  BEST4_colonocytes: "Colonocytes"
+  Stress_IEG_high: "Epithelial_other"
+exclude:
+  - "Unresolved"

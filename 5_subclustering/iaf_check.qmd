@@ -1,0 +1,236 @@
+---
+title: "Inflammation-associated fibroblasts (IAFs) in the stromal compartment"
+author: "Martín Suárez Álvarez"
+date: today
+format:
+    html:
+        embed-resources: true
+        code-fold: true
+        theme: minty
+        toc: true
+jupyter: kkik_parse
+---
+
+# Pre
+
+Check whether inflammation-associated fibroblasts (IAFs; *IL11*, *IL6*, *CXCL5*, Smillie et al. 2019, Friedrich et al. 2021) are present in the stromal compartment, before and after the removal of contamination and doublet clusters in `5_subclustering` (round 2 in `config/annotation/stromal.yaml`).
+
+The intermediate object (after round 1, before round 2) is not saved by `5_subclustering`, so it is rebuilt here with the same code and parameters. The reconstruction is validated by checking that removing the round 2 clusters gives exactly the cells of the saved stromal object.
+
+Render from the project root:
+
+```bash
+quarto render 5_subclustering/iaf_check.qmd
+```
+
+```{python}
+import scanpy as sc
+import pandas as pd
+import numpy as np
+import matplotlib.pyplot as plt
+import harmonypy as hm
+import plotnine as gg
+import matplotlib.colors as mcolors
+import yaml
+import session_info
+```
+
+```{python}
+plt.rcParams["font.sans-serif"] = "Nimbus sans"
+palette = [mcolors.to_hex(c) for c in plt.cm.tab20.colors + plt.cm.tab20b.colors]
+random_state = 275
+n_pcs = 30
+min_dist = 0.8
+spread = 1.0
+genes = ["IL11", "IL6", "CXCL5"]
+# extended IAF program (Smillie 2019 IAFs; Friedrich 2021 inflammatory fibroblasts)
+iaf_genes = ["IL11", "IL6", "CXCL5", "IL24", "IL13RA2", "TNFSF11", "CHI3L1", "MMP3", "MMP1", "CXCL1", "CXCL6", "CXCL8", "IL1R1", "PDPN"]
+context_genes = ["PDGFRA", "COL1A1", "PECAM1", "PTPRC", "CD3E"]
+with open("config/annotation/stromal.yaml") as fh:
+    settings = yaml.safe_load(fh)
+rounds = settings["remove"]
+```
+
+```{python}
+def process(adata, resolution):
+    adata.X = adata.layers["counts"].copy()
+    sc.pp.normalize_total(adata, target_sum=None)
+    adata.uns.pop("log1p", None)
+    sc.pp.log1p(adata)
+    adata.layers["lognorm"] = adata.X.copy()
+    sc.pp.highly_variable_genes(adata, layer="lognorm", batch_key="sample")
+    sc.pp.pca(adata, mask_var="highly_variable", random_state=random_state)
+    harmony_out = hm.run_harmony(adata.obsm["X_pca"][:, :n_pcs], adata.obs, "sample", random_state=random_state)
+    adata.obsm["X_pca_harmony"] = harmony_out.Z_corr
+    sc.pp.neighbors(adata, use_rep="X_pca_harmony", random_state=random_state, key_added="nn_harmony")
+    sc.tl.umap(adata, random_state=random_state, neighbors_key="nn_harmony", key_added="umap_harmony", min_dist=min_dist, spread=spread)
+    sc.tl.leiden(
+        adata, flavor="igraph", n_iterations=2, neighbors_key="nn_harmony",
+        resolution=resolution, key_added=f"leiden_{resolution}", random_state=random_state,
+    )
+    return adata
+
+
+def reset(adata):
+    adata.obs = adata.obs.drop(columns=[c for c in adata.obs.columns if c.startswith(("leiden_0", "leiden_1"))])
+    for key in list(adata.uns):
+        if key not in ["sample_colors"]:
+            del adata.uns[key]
+    adata.obsm.clear()
+    adata.obsp.clear()
+    adata.varm.clear()
+    return adata
+```
+
+# Rebuild the intermediate object
+
+```{python}
+full = sc.read_h5ad("4_annotation/outputs/files/Stromal.h5ad")
+doublets = pd.read_csv("0_QC/outputs/files/scDblFinder.csv", index_col="barcode")
+full.obs = full.obs.drop(columns=doublets.columns, errors="ignore").join(doublets)
+full_umap = full.obsm["umap_harmony"].copy()
+full = reset(full)
+
+# round 1: low-quality cluster on the first clustering of the compartment
+r1 = rounds[0]
+full = process(full, r1["resolution"])
+removed_r1 = full.obs[f"leiden_{r1['resolution']}"].isin([str(c) for c in r1["clusters"]])
+
+# round 2: contamination and doublet clusters after round 1
+r2 = rounds[1]
+inter = reset(full[~removed_r1].copy())
+inter = process(inter, r2["resolution"])
+key2 = f"leiden_{r2['resolution']}"
+reasons = {"11": "Immune contamination", "13": "Endothelial-fibroblast doublets"}
+inter.obs["fate"] = inter.obs[key2].astype(str).map(reasons).fillna("Kept").astype("category")
+```
+
+```{python}
+final = sc.read_h5ad("6_annotation/outputs/Stromal/files/sc.h5ad")
+kept_rebuilt = inter.obs_names[inter.obs["fate"] == "Kept"]
+validation = pd.Series({
+    "cells (global stromal)": full.n_obs,
+    "removed round 1": int(removed_r1.sum()),
+    "cells before round 2": inter.n_obs,
+    "removed round 2": int((inter.obs["fate"] != "Kept").sum()),
+    "kept (rebuilt)": len(kept_rebuilt),
+    "cells in saved object (5_subclustering)": sc.read_h5ad("5_subclustering/outputs/Stromal/files/sc.h5ad", backed="r").n_obs,
+    "cells in annotated object (6_annotation)": final.n_obs,
+    "rebuilt kept cells in annotated object": int(kept_rebuilt.isin(final.obs_names).sum()),
+})
+validation.to_frame("n")
+```
+
+Fate of every cell of the global stromal compartment:
+
+```{python}
+full.obs["fate"] = "Low quality (round 1)"
+full.obs.loc[inter.obs_names, "fate"] = inter.obs["fate"].astype(str)
+full.obs["fate"] = pd.Categorical(full.obs["fate"], ["Kept", "Low quality (round 1)", "Immune contamination", "Endothelial-fibroblast doublets"])
+full.obsm["umap_global"] = full_umap
+full.obs["fate"].value_counts().to_frame("cells")
+```
+
+# Expression before removal
+
+## Global stromal compartment (before any removal)
+
+UMAP from `4_annotation`, coloured by what happened to each cell in `5_subclustering`:
+
+```{python}
+fate_colors = [palette[0], palette[15], palette[6], palette[2]]
+full.uns["fate_colors"] = fate_colors
+sc.pl.embedding(full, basis="umap_global", color=["fate", "scDblFinder.class"], size=3)
+sc.pl.embedding(full, basis="umap_global", color=genes, layer="lognorm", cmap="magma", size=3, sort_order=True)
+```
+
+## After round 1, before removing contamination and doublets
+
+```{python}
+inter.obs["fate"] = inter.obs["fate"].cat.reorder_categories(["Kept", "Immune contamination", "Endothelial-fibroblast doublets"])
+inter.uns["fate_colors"] = [palette[0], palette[6], palette[2]]
+sc.pl.embedding(inter, basis="umap_harmony", color=["fate", key2, "scDblFinder.class"], size=4, legend_loc="on data")
+sc.pl.embedding(inter, basis="umap_harmony", color=genes + context_genes, layer="lognorm", cmap="magma", size=4, sort_order=True, ncols=4)
+```
+
+# Expression after removal (annotated object)
+
+```{python}
+sc.pl.embedding(final, basis="umap_harmony", color=["cell_type_3", "condition"], size=4)
+sc.pl.embedding(final, basis="umap_harmony", color=genes, layer="lognorm", cmap="magma", size=4, sort_order=True)
+```
+
+```{python}
+sc.pl.dotplot(final, var_names=[g for g in iaf_genes if g in final.var_names], groupby="cell_type_3", layer="lognorm", title="IAF program per cell type")
+final.obs["cell_type_condition"] = final.obs["cell_type_3"].astype(str) + " | " + final.obs["condition"].astype(str)
+sc.pl.dotplot(final, var_names=genes, groupby="cell_type_condition", layer="lognorm", title="IL11, IL6, CXCL5 by condition")
+```
+
+# Where do the expressing cells end up?
+
+Cells with at least one count of each gene, by fate, and the fraction of scDblFinder doublets among them. If IAFs had been removed as doublets, expressing cells would concentrate in the removed groups and be called doublets more often than the rest.
+
+```{python}
+def detection(adata, group):
+    rows = []
+    counts = adata[:, genes].layers["counts"]
+    counts = counts.toarray() if hasattr(counts, "toarray") else np.asarray(counts)
+    for i, g in enumerate(genes):
+        pos = counts[:, i] > 0
+        df = adata.obs.assign(pos=pos, dbl=adata.obs["scDblFinder.class"] == "doublet")
+        for name, d in df.groupby(group, observed=True):
+            rows.append({
+                "gene": g, group: name, "cells": len(d), "expressing": int(d["pos"].sum()),
+                "pct_expressing": round(100 * d["pos"].mean(), 2),
+                "pct_doublets_expressing": round(100 * d.loc[d["pos"], "dbl"].mean(), 1) if d["pos"].any() else np.nan,
+                "pct_doublets_not_expressing": round(100 * d.loc[~d["pos"], "dbl"].mean(), 1),
+            })
+    return pd.DataFrame(rows)
+
+
+detection(full, "fate")
+```
+
+Within the annotated object:
+
+```{python}
+detection(final, "cell_type_3")
+```
+
+# Per-sample detection in fibroblasts
+
+Fraction of fibroblasts expressing each gene per sample, by condition (annotated object).
+
+```{python}
+fib = final[final.obs["cell_type_2"] == "Fibroblasts"]
+counts = fib[:, genes].layers["counts"]
+counts = counts.toarray() if hasattr(counts, "toarray") else np.asarray(counts)
+per_sample = (
+    pd.DataFrame(counts > 0, columns=genes, index=fib.obs_names)
+    .join(fib.obs[["sample", "condition", "patient_id"]].astype(str))
+    .melt(id_vars=["sample", "condition", "patient_id"], var_name="gene", value_name="pos")
+    .groupby(["sample", "condition", "patient_id", "gene"], as_index=False)
+    .agg(fibroblasts=("pos", "size"), pct=("pos", "mean"))
+)
+per_sample["pct"] *= 100
+(
+    gg.ggplot(per_sample, gg.aes(x="condition", y="pct"))
+    + gg.geom_boxplot(outlier_shape="")
+    + gg.geom_jitter(gg.aes(color="patient_id"), width=0.15, size=2)
+    + gg.facet_wrap("~gene", scales="free_y")
+    + gg.scale_color_manual(palette)
+    + gg.theme_bw()
+    + gg.theme(text=gg.element_text(family="Nimbus sans"), figure_size=(9, 3.5))
+    + gg.labs(y="% fibroblasts expressing", x="")
+)
+```
+
+```{python}
+per_sample.pivot_table(index=["patient_id", "sample", "condition"], columns="gene", values="pct").round(2)
+```
+
+# Session info
+
+```{python}
+session_info.show(std_lib=True, dependencies=True)
+```

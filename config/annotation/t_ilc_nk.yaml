@@ -1,0 +1,75 @@
+# t_ilc_nk compartment: settings for 5_subclustering and 6_annotation
+# HGCA lineages scored in 6_annotation (metadata/gca_annotation.xlsx)
+hgca_lineages: ["Lymphoid"]
+# T, ILC and NK cells from the immune compartment (6_annotation), re-processed in 5_subclustering
+input: "6_annotation/outputs/Immune/files/T_ILC_NK.h5ad"
+# as immune, plus all immunoglobulin constant genes and JCHAIN (ambient plasma cell RNA)
+hvg_exclude: '^(IG[HKL]V|TR[ABDG]V|IG[HKL][DJ]\d|TR[ABDG][DJ]\d|IGKC$|IGLC\d|IGLL5$|IGHGP$|IGH[AGMDE]\d?$|JCHAIN$)'
+# first-pass clusters removed before re-processing in 5_subclustering
+remove:
+  resolution: 1.0
+  clusters: ["2"] # low quality
+  reasons:
+    "2": >-
+      Low quality: lowest median counts of the subset (~630), no T, NK or ILC program, and top
+      genes are the long or nuclear transcripts and ambient genes seen in the other low-quality
+      clusters (TALAM1, FN1, COL1A2, SERPINE1, NALF1), all with log fold changes below 1.
+# provisional labels of the first-pass clusters (before removal), kept as first_pass_label
+first_pass:
+  resolution: 1.0
+  clusters:
+    "0": "T_CD8_NK" # KLRG1+ effector memory CD8
+    "1": "T_CD4" # TOX/TOX2+, ICOS, MAF; Tfh/Tph-like, no exhaustion receptors
+    "2": "Low_quality"
+    "3": "T_CD8_NK" # tissue-resident cytotoxic CD8 (ITGAE, ITGA1, GNLY, KLRD1), NK-like cells
+    "4": "T_naive_CM" # LEF1, TCF7, CCR7, SELL; CD4 and CD8
+    "5": "T_Treg" # FOXP3, IL2RA, IKZF2, CTLA4, IL1R1
+    "6": "T_CD4" # Th17-like (RORA, MAF, CCR6, IL23R)
+    "7": "ILC3" # KIT, RORC, IL23R, PCDH9
+    "8": "T_CD4" # memory / activated (IL7R, CD69, TNFAIP3)
+# annotation (6_annotation) of the re-processed clusters:
+# clusters -> cell_type_3, cell_type_2 groups cell_type_3
+resolution: 1.0
+clusters:
+  "0": "T_CD8_NK" # KLRG1, AOAH, CRTAM; effector memory CD8
+  "1": "T_CD8_NK" # ITGA1, KLRD1, GNLY; tissue-resident cytotoxic CD8 and NK-like cells
+  "2": "T_naive_CM" # LEF1, TCF7, CCR7, BACH2
+  "3": "T_Treg" # IKZF2, IL2RA, FOXP3, IL1R1
+  "4": "T_CD4" # RORA, RBPJ (Th17-like)
+  "5": "T_CD4" # RORA, MAST4
+  "6": "T_CD4" # IL7R, CD69, TNFAIP3 (memory / activated)
+  "7": "T_CD4" # TOX, TOX2, TSHZ2 (Tfh/Tph-like)
+  "8": "ILC3" # KIT, TOX2, RORC, PCDH9
+  "9": "T_naive_CM" # LEF1, CCR7; 86 cells
+  "10": "T_PC_doublets" # JCHAIN, IGKC, IGHG1, XBP1; 45% called doublets
+cell_type_2:
+  T_CD8_NK: "T_ILC_NK"
+  T_CD4: "T_ILC_NK"
+  T_naive_CM: "T_ILC_NK"
+  T_Treg: "T_ILC_NK"
+  ILC3: "T_ILC_NK"
+exclude:
+  - "T_PC_doublets"
+# genes plotted on the UMAP in 5_subclustering instead of the default lineage markers
+lineage_markers: [
+  # T cells and subsets
+  "CD3E", "CD4", "CD8A", "CD8B", "TRDC",
+  # Tregs
+  "FOXP3", "IL2RA", "CTLA4",
+  # transcription factors (Th1/ILC1/NK, Th2/ILC2, Th17/ILC3, NK)
+  "TBX21", "GATA3", "RORC", "EOMES",
+  # cytokines
+  "IFNG", "IL17A", "IL22",
+  # cytotoxicity
+  "GZMA", "GZMB", "GZMK", "PRF1", "NKG7", "GNLY",
+  # NK cells
+  "KLRD1", "NCAM1", "FCGR3A",
+  # MAIT / innate-like
+  "KLRB1", "SLC4A10", "ZBTB16",
+  # tissue residency, activation and naive/memory
+  "ITGAE", "CD69", "KLRG1", "SELL", "CCR7", "TCF7", "IL7R",
+  # ILC3
+  "KIT", "IL23R",
+  # exhaustion / Tfh, proliferation
+  "PDCD1", "CXCL13", "MKI67",
+]

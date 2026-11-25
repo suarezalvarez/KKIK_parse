@@ -1,0 +1,55 @@
+Wed Nov 25 05:11:19 PM CET 2026
+== 8_composition
+
+Starting kkik_parse kernel...[IPKernelApp] WARNING | Kernel is running over TCP without encryption. All communication (including code and outputs) is sent in plain text and is susceptible to eavesdropping. Use IPC transport or launch with kernel manager-provisioned CurveZMQ keys to enable transport encryption.
+Done
+
+Executing '8_composition.quarto_ipynb'
+  Cell 1/18: ''...Done
+  Cell 2/18: ''...Done
+  Cell 3/18: ''...Done
+  Cell 4/18: ''...Done
+  Cell 5/18: ''...Done
+  Cell 6/18: ''...Done
+  Cell 7/18: ''...Done
+  Cell 8/18: ''...Done
+  Cell 9/18: ''...Done
+  Cell 10/18: ''...Done
+  Cell 11/18: ''...Done
+  Cell 12/18: ''...Done
+  Cell 13/18: ''...Done
+  Cell 14/18: ''...Done
+  Cell 15/18: ''...Done
+  Cell 16/18: ''...Done
+  Cell 17/18: ''...Done
+  Cell 18/18: ''...Done
+
+[1mpandoc [22m
+  to: html
+  output-file: 8_composition.html
+  standalone: true
+  embed-resources: true
+  section-divs: true
+  html-math-method: mathjax
+  wrap: none
+  default-image-extension: png
+  toc: true
+  variables: {}
+  
+[1mmetadata[22m
+  document-css: false
+  link-citations: true
+  date-format: long
+  lang: en
+  engines:
+    - path: /home/marsua/minstallation/miniforge3/share/quarto/extension-subtrees/julia-engine/_extensions/julia-engine/julia-engine.js
+  title: Cell type composition
+  author: Martín Suárez Álvarez
+  date: today
+  jupyter: kkik_parse
+  theme: minty
+  
+Output created: 8_composition.html
+
+EXIT: 0
+Wed Nov 25 05:12:27 PM CET 2026

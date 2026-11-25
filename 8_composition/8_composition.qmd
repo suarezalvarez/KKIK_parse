@@ -1,0 +1,678 @@
+---
+title: "Cell type composition"
+author: "Martín Suárez Álvarez"
+date: today
+format:
+    html:
+        embed-resources: true
+        code-fold: true
+        theme: minty
+        toc: true
+jupyter: kkik_parse
+---
+
+# Pre
+
+::: {.callout-note}
+The `uv` python interpreter lives in `~/minstallation/.venvs/KKIK_parse/bin/python`
+
+Render from the project root after `7_merge`:
+
+```bash
+quarto render 8_composition/8_composition.qmd
+```
+:::
+
+Cell type fractions per sample from the merged, annotated object (`7_merge`), and a PCA of the centred log-ratio (CLR) transformed composition.
+
+```{python}
+import scanpy as sc
+import pandas as pd
+import numpy as np
+import os
+import matplotlib.pyplot as plt
+import plotnine as gg
+from sklearn.decomposition import PCA
+import session_info
+```
+
+Figure settings:
+
+```{python}
+plt.rcParams["font.sans-serif"] = "Nimbus sans"
+# discrete colours: matplotlib tab10, or tab20 when a plot has more than 10 categories
+import matplotlib.colors as mcolors
+
+tab10 = [mcolors.to_hex(c) for c in plt.cm.tab10.colors]
+tab20 = [mcolors.to_hex(c) for c in plt.cm.tab20.colors]
+
+
+def palette_for(n):
+    return tab10 if n <= 10 else tab20
+
+
+# condition colours: tab10 red and blue
+condition_colors = {"Inflamed": tab10[3], "Non-inflamed": tab10[0]}
+# colectomy markers under the bars: open circle before, filled square for the colectomy specimen,
+# filled triangle after the colectomy (fills in colectomy_fills)
+colectomy_shapes = {"pre-colectomy": "o", "colectomy": "s", "post-colectomy": "^"}
+colectomy_fills = {"pre-colectomy": "white", "colectomy": "black", "post-colectomy": "black"}
+# plot theme (translation of the R `my_theme`), added on top of theme_bw in every plot; facetted
+# plots also set strip_background=element_blank(). ggplot2 linewidths are in mm and plotnine sizes in
+# points, so linewidth 0.5 becomes 0.5 * 72.27 / 25.4 = 1.42 pt.
+my_theme = gg.theme(
+    text=gg.element_text(family="Nimbus sans"),
+    panel_grid_major=gg.element_blank(),
+    panel_grid_minor=gg.element_blank(),
+    panel_border=gg.element_rect(color="black", fill="none", size=0.5 * 72.27 / 25.4),
+    panel_background=gg.element_blank(),
+    legend_text=gg.element_text(size=16),
+    legend_title=gg.element_text(size=16),
+    axis_title=gg.element_text(size=16),
+    axis_text=gg.element_text(size=16, color="black"),
+    axis_line=gg.element_blank(),
+    plot_title=gg.element_text(size=16),
+)
+# text kept as text (TrueType) in the pdf figures, editable in Illustrator / Inkscape
+plt.rcParams["pdf.fonttype"] = 42
+
+# plotnine 0.15 stacks plots (`/`) and its layout engine resizes them so that all panels have the
+# same height (RowsTree.resize). RatioStack stores the wanted panel height ratios on its gridspec and
+# the patched resize uses them (other stacks keep the default). Relies on plotnine internals (0.15.8).
+from dataclasses import dataclass, field
+from plotnine.composition import Stack
+from plotnine._mpl.gridspec import p9GridSpec
+from plotnine._mpl.layout_manager._layout_tree import RowsTree
+from mizani.breaks import breaks_extended
+
+
+@dataclass(repr=False)
+class RatioStack(Stack):
+    height_ratios: list = field(default=None)  # relative panel heights, top to bottom
+
+    def _create_gridspec(self, figure, nest_into):
+        self.gridspec = p9GridSpec(self.nrow, self.ncol, figure, nest_into=nest_into)
+        self.gridspec.panel_ratios = self.height_ratios
+
+
+_rows_resize = RowsTree.resize
+
+
+def _ratio_resize(self):
+    ratios = getattr(self.gridspec, "panel_ratios", None)
+    if ratios is None:
+        return _rows_resize(self)
+    plot_heights = np.array(self.plot_heights)
+    panel_heights = np.array(self.panel_heights)
+    ratios = np.asarray(ratios, dtype=float)
+    # share the total panel height by the ratios; keep the space around each panel (titles, axes)
+    new_plot_heights = panel_heights.sum() * ratios / ratios.sum() + (plot_heights - panel_heights)
+    self.gridspec.set_height_ratios(new_plot_heights / new_plot_heights.max())
+    self.resize_sub_compositions()
+
+
+RowsTree.resize = _ratio_resize
+```
+
+Parameters:
+
+```{python}
+step = "8_composition"
+levels = ["cell_type_1", "cell_type_2", "cell_type_3"]
+pseudocount = 0.5  # added to the cell counts before the CLR transformation (zeros)
+sample_meta_cols = [
+    "patient_id",
+    "timepoint",
+    "date_of_collection",
+    "condition",
+    "patient_outcome",
+    "colon_anatomic_region",
+    "sample_flagged",
+]
+```
+
+Create folders for outputs:
+
+```{python}
+resdir = f"{step}/outputs/files"
+os.makedirs(resdir, exist_ok=True)
+```
+
+Read the cell annotation and the sample metadata (only `obs` is needed):
+
+```{python}
+obs = sc.read_h5ad("7_merge/outputs/files/sc.h5ad", backed="r").obs[["sample"] + sample_meta_cols + levels].copy()
+for level in levels:
+    obs[level] = obs[level].astype(str)
+obs["sample"] = obs["sample"].astype(str)
+samples = obs.groupby("sample", observed=True)[sample_meta_cols].first()
+for col in ["patient_id", "timepoint", "condition", "patient_outcome", "colon_anatomic_region"]:
+    samples[col] = samples[col].astype(str)
+samples["sample_flagged"] = samples["sample_flagged"].astype(bool)
+samples["date_of_collection"] = pd.to_datetime(samples["date_of_collection"].astype(str))
+samples["n_cells"] = obs["sample"].value_counts()
+# responders first, then non-responders; within each, patients and their samples in time order
+outcome_order = ["Responder", "Non-responder"]
+samples["outcome_rank"] = samples["patient_outcome"].map({o: i for i, o in enumerate(outcome_order)})
+samples = samples.sort_values(["outcome_rank", "patient_id", "date_of_collection", "timepoint"]).drop(columns="outcome_rank")
+samples
+```
+
+Samples flagged in `7_merge` (more than half of their cells removed as low quality, contamination or doublets) are marked with `*` in the plots; their composition is less reliable.
+
+```{python}
+samples["label"] = samples.index + np.where(samples["sample_flagged"], "*", "")
+# colectomy status of the non-responders, as in ../../KKIK_crossmodalities/metadata/
+# KKIK_samples_all_modalities.csv (colectomy_specimen_master, after_colectomy). KS2015, KS2107 and
+# KS2201 had a colectomy; KS2208 and KS2209 did not. KS2015_T3 and KS2015_T3_2 (cecum, same day) are
+# the colectomy specimen; KS2015_T4, KS2107_T3 and KS2201_T3 are rectal stump samples after colectomy.
+colectomy_status = {
+    "KS2015_T1": "pre-colectomy",
+    "KS2015_T2": "pre-colectomy",
+    "KS2015_T3": "colectomy",
+    "KS2015_T3_2": "colectomy",
+    "KS2015_T4": "post-colectomy",
+    "KS2107_T2_2": "pre-colectomy",
+    "KS2107_T3": "post-colectomy",
+    "KS2201_T1": "pre-colectomy",
+    "KS2201_T2": "pre-colectomy",
+    "KS2201_T3": "post-colectomy",
+}
+samples["colectomy"] = samples.index.map(colectomy_status)
+samples["colectomy"] = samples["colectomy"].fillna(
+    pd.Series(np.where(samples["patient_outcome"] == "Non-responder", "no colectomy", "not applicable"), index=samples.index)
+)
+samples[["patient_id", "patient_outcome", "colon_anatomic_region", "colectomy"]].query("patient_outcome == 'Non-responder'")
+# facet strips: patient and response (R responder, NR non-responder; the full word does not fit
+# the narrow panels at 16 pt)
+samples["patient_label"] = samples["patient_id"] + "\n" + samples["patient_outcome"].map({"Responder": "R", "Non-responder": "NR"})
+# facet order follows the sample order (responders first)
+samples["patient_label"] = pd.Categorical(samples["patient_label"], categories=samples["patient_label"].unique())
+order_patient = samples.index.tolist()
+# days since the first biopsy of the same patient
+samples["days_from_first"] = (
+    samples["date_of_collection"] - samples.groupby("patient_id")["date_of_collection"].transform("min")
+).dt.days
+samples["label_days"] = samples["label"] + " (day " + samples["days_from_first"].astype(str) + ")"
+order_days = samples.sort_values(["days_from_first", "patient_id", "timepoint"]).index.tolist()
+```
+
+# Cell counts and fractions
+
+Compartment proportions (`cell_type_1`) are computed over all annotated cells of the sample. `cell_type_2` and `cell_type_3` are computed within each compartment (fraction of the epithelial, stromal or immune cells of the sample), so that they are not driven by the compartment proportions. Samples with few cells in a compartment have noisy fractions; the plot above each barplot gives the number of cells the fractions of each sample are computed over (all cells, or the cells of the compartment).
+
+```{python}
+compartments = sorted(obs["cell_type_1"].unique())
+counts = {level: pd.crosstab(obs["sample"], obs[level]) for level in levels}
+panels = {("All cells", "cell_type_1"): counts["cell_type_1"]}
+for compartment in compartments:
+    sub = obs[obs["cell_type_1"] == compartment]
+    for level in ["cell_type_2", "cell_type_3"]:
+        panels[(compartment, level)] = pd.crosstab(sub["sample"], sub[level]).reindex(
+            samples.index, fill_value=0
+        )
+fractions = {key: c.div(c.sum(axis=1), axis=0).fillna(0) for key, c in panels.items()}
+
+
+def fraction_plot(key, x, order, facet, figure_size=(18, 12)):
+    """Stacked barplot of the fractions with, on top, the number of cells each fraction is computed over."""
+    top, p = fraction_parts(key, x, order, facet)
+    return RatioStack([top, p], height_ratios=[1, 3.5]) & gg.theme(
+        figure_size=figure_size
+    )
+
+
+def fraction_parts(
+    key,
+    x,
+    order,
+    facet,
+    strips=True,
+    xlabels=True,
+    markers=True,
+    tag=None,
+    ylab=None,
+    filllab=None,
+    ybreaks=(0, 0.25, 0.5, 0.75, 1),
+    marker_y=(-0.04, -0.10, -0.13),
+):
+    """Cell number plot and fraction barplot of fraction_plot, as separate ggplots.
+
+    strips: facet strips on the cell number plot; xlabels: sample labels under the bars; markers:
+    condition and colectomy marker rows under the bars (all off for the inner panels of the figure).
+    """
+    df = (
+        fractions[key]
+        .reset_index()
+        .melt(id_vars="sample", var_name="cell_type", value_name="fraction")
+        .merge(samples, left_on="sample", right_index=True)
+    )
+    df[x] = pd.Categorical(df[x], categories=samples.loc[order, x])
+    n = samples[[x, "patient_label", "condition", "colectomy"]].assign(
+        n=panels[key].sum(axis=1)
+    )
+    n[x] = pd.Categorical(n[x], categories=samples.loc[order, x])
+    colectomy = n[n["colectomy"].isin(colectomy_shapes)]
+    p = (
+        gg.ggplot(df, gg.aes(x=x, y="fraction", fill="cell_type"))
+        + gg.geom_col()
+        + gg.scale_fill_manual(values=palette_for(fractions[key].shape[1]))
+    )
+    if markers:
+        # condition of each sample, as a square below its bar
+        p = (
+            p
+            + gg.geom_point(
+                gg.aes(x=x, y=marker_y[0], color="condition"),
+                data=n,
+                inherit_aes=False,
+                shape="s",
+                size=4,
+            )
+            + gg.scale_color_manual(values=condition_colors)
+        )
+        # colectomy state of the non-responders, as a second marker row: one layer per state,
+        # because the fill scale is taken by the cell types
+        present = [s for s in colectomy_shapes if (colectomy["colectomy"] == s).any()]
+        for state in present:
+            p = p + gg.geom_point(
+                gg.aes(x=x, y=marker_y[1], shape="colectomy"),
+                data=colectomy[colectomy["colectomy"] == state],
+                inherit_aes=False,
+                size=3.5,
+                fill=colectomy_fills[state],
+            )
+        p = p + gg.scale_shape_manual(
+            values=colectomy_shapes,
+            breaks=present,
+            guide=gg.guide_legend(
+                override_aes={"fill": [colectomy_fills[s] for s in present]}
+            ),
+        )
+    p = (
+        p
+        + gg.scale_y_continuous(
+            limits=(marker_y[2] if markers else 0, 1),
+            breaks=list(ybreaks),
+            expand=(0, 0, 0, 0.01),
+        )
+        + gg.theme_bw()
+        + my_theme
+        + gg.theme(
+            strip_background=gg.element_blank(),
+            strip_text=gg.element_blank(),  # the strips are drawn on the cell number plot above
+            axis_text_x=gg.element_text(size=16, color="black", rotation=90)
+            if xlabels
+            else gg.element_blank(),
+            axis_ticks_major_x=None if xlabels else gg.element_blank(),
+        )
+        + gg.labs(
+            x="",
+            y=ylab
+            or (
+                "fraction of cells"
+                if key[0] == "All cells"
+                else f"fraction of {key[0].lower()} cells"
+            ),
+            fill=filllab or key[1],
+            color="condition",
+            shape="colectomy",
+        )
+    )
+    # number of cells the fractions are computed over (all cells, or the cells of the compartment)
+    top = (
+        gg.ggplot(n, gg.aes(x=x, y="n"))
+        + gg.geom_col(fill="grey")
+        + gg.scale_y_continuous(breaks=breaks_extended(n=3), expand=(0, 0, 0.05, 0))
+        + gg.theme_bw()
+        + my_theme
+        + gg.theme(
+            strip_background=gg.element_blank(),
+            strip_text=gg.element_text(size=16) if strips else gg.element_blank(),
+            axis_text_x=gg.element_blank(),
+            axis_ticks_major_x=gg.element_blank(),
+        )
+        + gg.labs(x="", y="cells", tag=tag)
+    )
+    if facet:
+        # facet strips show the patient and its response (R / NR)
+        facets = gg.facet_grid(". ~ patient_label", scales="free_x", space="free_x")
+        p, top = p + facets, top + facets
+    return top, p
+
+
+def plot_fractions(key, x, order, facet):
+    fraction_plot(key, x, order, facet).show()
+
+
+def fraction_tabs(x, order, facet):
+    print("::: {.panel-tabset}\n")
+    print("\n### Compartments (cell_type_1)\n")
+    plot_fractions(("All cells", "cell_type_1"), x, order, facet)
+    for compartment in compartments:
+        print(f"\n### {compartment}\n")
+        print("::: {.panel-tabset}\n")
+        for level in ["cell_type_2", "cell_type_3"]:
+            print(f"\n#### {level}\n")
+            plot_fractions((compartment, level), x, order, facet)
+        print("\n:::\n")
+    print("\n:::\n")
+```
+
+## Per patient, ordered by timepoint
+
+Samples of each patient ordered by collection date (and timepoint for samples taken the same day). Responders are shown first, then non-responders; each panel is labelled with the patient and their response to treatment (R: responder, NR: non-responder). The square below each bar gives the condition (red: inflamed, blue: non-inflamed). In the non-responders who had a colectomy, the second marker row shows samples taken before the colectomy (open circle), the colectomy specimen (filled square) and samples taken after it (filled triangle); KS2208 and KS2209 had no colectomy.
+
+```{python}
+#| output: asis
+fraction_tabs("label", order_patient, facet=True)
+```
+
+## Ordered by time from the first biopsy
+
+All samples ordered by the number of days since the first biopsy of the same patient (day 0 = first biopsy; given in the label). Samples taken the same day are ordered by patient and timepoint.
+
+```{python}
+#| output: asis
+fraction_tabs("label_days", order_days, facet=False)
+```
+
+# CLR-transformed composition
+
+Proportions are compositional: they sum to 1, so an increase of one cell type forces a decrease of the others. The centred log-ratio transformation, $\mathrm{clr}(x)_i = \log x_i - \frac{1}{D}\sum_j \log x_j$, maps each sample's composition to log-ratios against its geometric mean, where Euclidean methods such as PCA can be used. Zero counts are replaced by adding a pseudocount of `{python} pseudocount` cells to every cell type of every sample before computing proportions.
+
+Two versions are computed:
+
+- **All cells**: composition of all annotated cells of the sample. Differences between compartments (e.g. more immune cells) dominate; these also reflect biopsy depth and dissociation, not only biology.
+- **Within compartment**: composition of the cells of each compartment (`cell_type_1`) separately, removing the effect of the compartment proportions.
+
+```{python}
+def clr(count_table):
+    x = count_table + pseudocount
+    logx = np.log(x.div(x.sum(axis=1), axis=0))
+    return logx.sub(logx.mean(axis=1), axis=0)
+
+
+def run_pca(table):
+    pca = PCA(n_components=min(table.shape) - 1)
+    scores = pd.DataFrame(
+        pca.fit_transform(table - table.mean()),
+        index=table.index,
+        columns=[f"PC{i + 1}" for i in range(pca.n_components_)],
+    )
+    loadings = pd.DataFrame(pca.components_.T, index=table.columns, columns=scores.columns)
+    return scores, loadings, pca.explained_variance_ratio_
+
+
+clr_tables = {}
+for level in ["cell_type_2", "cell_type_3"]:
+    clr_tables[(level, "all cells")] = clr(counts[level])
+    for compartment in sorted(obs["cell_type_1"].unique()):
+        sub = obs[obs["cell_type_1"] == compartment]
+        table = pd.crosstab(sub["sample"], sub[level]).reindex(samples.index, fill_value=0)
+        if table.shape[1] > 2:
+            clr_tables[(level, compartment)] = clr(table)
+```
+
+## PCA
+
+PC1 and PC2 of the CLR-transformed composition. Colour by each sample variable; the loadings show the cell types driving each component (positive: higher in samples with high scores).
+
+```{python}
+def plot_scores(scores, var_ratio, color, title):
+    df = scores.join(samples)
+    if color == "date_of_collection":
+        df[color] = df[color].dt.year + (df[color].dt.dayofyear - 1) / 365
+    df["shape"] = df["condition"].astype(str)
+    if color != "date_of_collection":
+        df[color] = df[color].astype(str)
+    p = (
+        gg.ggplot(df, gg.aes(x="PC1", y="PC2", color=color, shape="shape"))
+        + gg.geom_point(size=3)
+        + (
+            gg.scale_color_cmap("viridis")
+            if color == "date_of_collection"
+            else gg.scale_color_manual(values=condition_colors if color == "condition" else palette_for(df[color].nunique()))
+        )
+        + gg.geom_text(gg.aes(label="label"), size=6, nudge_y=0.08 * (df["PC2"].max() - df["PC2"].min()), show_legend=False)
+        + gg.theme_bw()
+        + my_theme
+        + gg.theme(figure_size=(10, 8))
+        + gg.labs(
+            x=f"PC1 ({100 * var_ratio[0]:.1f}%)",
+            y=f"PC2 ({100 * var_ratio[1]:.1f}%)",
+            shape="condition",
+            title=title,
+        )
+    )
+    p.show()
+
+
+def plot_loadings(loadings, n=8):
+    rows = []
+    for pc in ["PC1", "PC2"]:
+        top = loadings[pc].abs().sort_values(ascending=False).head(n).index
+        rows.append(pd.DataFrame({"pc": pc, "cell_type": top, "loading": loadings.loc[top, pc].values}))
+    df = pd.concat(rows)
+    df["cell_type"] = pd.Categorical(df["cell_type"], categories=df.sort_values("loading")["cell_type"].unique())
+    (
+        gg.ggplot(df, gg.aes(x="cell_type", y="loading", fill="loading > 0"))
+        + gg.geom_col()
+        + gg.scale_fill_manual(values=[tab10[0], tab10[3]])
+        + gg.coord_flip()
+        + gg.facet_wrap("~pc", scales="free_y")
+        + gg.theme_bw()
+        + my_theme
+        + gg.theme(
+            strip_background=gg.element_blank(),
+            strip_text=gg.element_text(size=16),
+            figure_size=(14, 6),
+            legend_position="none",
+        )
+        + gg.labs(x="", y="loading")
+    ).show()
+```
+
+```{python}
+#| output: asis
+colors = ["condition", "patient_id", "patient_outcome", "date_of_collection", "colon_anatomic_region", "sample_flagged"]
+pca_scores = {}
+for level in ["cell_type_2", "cell_type_3"]:
+    print(f"\n### {level}\n")
+    print("::: {.panel-tabset}\n")
+    for (lvl, subset), table in clr_tables.items():
+        if lvl != level:
+            continue
+        print(f"\n#### {subset}\n")
+        scores, loadings, var_ratio = run_pca(table)
+        pca_scores[(level, subset)] = scores
+        print("::: {.panel-tabset}\n")
+        for color in colors:
+            print(f"\n##### {color}\n")
+            plot_scores(scores, var_ratio, color, f"{level}, {subset}")
+        print("\n##### loadings\n")
+        plot_loadings(loadings)
+        print("\n:::\n")
+    print("\n:::\n")
+```
+
+## Sensitivity: without flagged samples
+
+PCA of the CLR-transformed composition of all cells, without the flagged samples (`{python} samples.index[samples["sample_flagged"]].tolist()`), to check whether they drive the main axes.
+
+```{python}
+#| output: asis
+keep = samples.index[~samples["sample_flagged"]]
+print("::: {.panel-tabset}\n")
+for level in ["cell_type_2", "cell_type_3"]:
+    print(f"\n### {level}\n")
+    scores, loadings, var_ratio = run_pca(clr(counts[level].loc[keep]))
+    plot_scores(scores, var_ratio, "condition", f"{level}, all cells, without flagged samples")
+    plot_loadings(loadings)
+print("\n:::\n")
+```
+
+# Figure
+
+Figure panels for publication, saved as pdf in `8_composition/outputs/figures/` (one file per panel and all panels in `composition_figure.pdf`, one per page):
+
+1. Compartment proportions (`cell_type_1`) per sample.
+2. `cell_type_2` proportions within each compartment.
+3. PCA of the CLR-transformed `cell_type_2` composition within each compartment, with the samples of each patient joined in time order: arrows go from every sample of a collection date to every sample of the patient's next date, and samples taken the same day (KS2102_T3_1/T3_2, KS2110_T1_1/T1_2, KS2015_T3/T3_2: one inflamed and one non-inflamed biopsy) are joined by a dashed line without direction. Point colour gives the patient and shape the condition (circle: inflamed, triangle: non-inflamed).
+
+In the barplots, the top plot gives the number of cells each fraction is computed over; strips give the patient and response (R: responder, NR: non-responder); the squares below the bars give the condition (red: inflamed, blue: non-inflamed) and the second marker row the colectomy state of the non-responders (open circle: before colectomy, filled square: colectomy specimen, filled triangle: after colectomy). `*` marks samples with more than half of their cells removed in quality control.
+
+```{python}
+figdir = f"{step}/outputs/figures"
+os.makedirs(figdir, exist_ok=True)
+# patient colours: tab10 without its blue and red, which mark the condition (point fill)
+patient_colors = dict(zip(samples["patient_id"].unique(), [c for i, c in enumerate(tab10) if i not in (0, 3)]))
+
+
+def trajectory_plot(table, title, legend=True, tag=None, labels=True, figure_size=(10, 8)):
+    """PC1 vs PC2 of a CLR table; samples of the same patient joined in time order (labels: timepoints)."""
+    scores, _, var_ratio = run_pca(table)
+    df = scores[["PC1", "PC2"]].join(samples)
+    # arrows from every sample of a collection date to every sample of the next date of the same
+    # patient; samples taken the same day (different site or condition) are joined by a dashed line
+    # without direction. Segments are drawn between 8% and 88% (arrows) or 8% and 92% (same day) of
+    # the distance so that they do not hide under the points.
+    arrows, same_day = [], []
+    for _, pat in df.groupby("patient_id"):
+        days = [d for _, d in pat.groupby("date_of_collection")]  # in date order
+        for a, b in zip(days[:-1], days[1:]):
+            arrows += [(r0, r1) for _, r0 in a.iterrows() for _, r1 in b.iterrows()]
+        for d in days:
+            rows = list(d.iterrows())
+            same_day += [(rows[i][1], rows[j][1]) for i in range(len(rows)) for j in range(i + 1, len(rows))]
+
+    def segments(pairs, start, end):
+        return pd.DataFrame(
+            [
+                {
+                    "PC1": r0["PC1"] + start * (r1["PC1"] - r0["PC1"]),
+                    "PC2": r0["PC2"] + start * (r1["PC2"] - r0["PC2"]),
+                    "PC1_end": r0["PC1"] + end * (r1["PC1"] - r0["PC1"]),
+                    "PC2_end": r0["PC2"] + end * (r1["PC2"] - r0["PC2"]),
+                }
+                for r0, r1 in pairs
+            ],
+            columns=["PC1", "PC2", "PC1_end", "PC2_end"],
+        )
+
+    nudge = 0.04 * (df["PC2"].max() - df["PC2"].min())
+    return (
+        gg.ggplot(df, gg.aes(x="PC1", y="PC2"))
+        + gg.geom_segment(
+            gg.aes(xend="PC1_end", yend="PC2_end"), data=segments(arrows, 0.08, 0.88),
+            arrow=gg.arrow(length=0.08, type="closed"), size=1.2, color="lightgrey",
+        )
+        + gg.geom_segment(
+            gg.aes(xend="PC1_end", yend="PC2_end"), data=segments(same_day, 0.08, 0.92),
+            size=1.2, color="lightgrey", linetype="dashed",
+        )
+        # colour: patient; shape: condition
+        + gg.geom_point(gg.aes(color="patient_id", fill="patient_id", shape="condition"), size=5, stroke=0)
+        + (
+            gg.geom_text(gg.aes(label="timepoint", color="patient_id"), size=12, nudge_y=nudge, show_legend=False)
+            if labels
+            else None
+        )
+        + gg.scale_color_manual(values=patient_colors, breaks=list(patient_colors))
+        + gg.scale_fill_manual(values=patient_colors, breaks=list(patient_colors))
+        + gg.scale_shape_manual(values={"Inflamed": "o", "Non-inflamed": "^"})
+        + gg.theme_bw()
+        + my_theme
+        + gg.theme(figure_size=figure_size, legend_position="right" if legend else "none")
+        + gg.labs(
+            x=f"PC1 ({100 * var_ratio[0]:.1f}%)",
+            y=f"PC2 ({100 * var_ratio[1]:.1f}%)",
+            color="patient",
+            fill="patient",
+            shape="condition",
+            title=title,
+            tag=tag,
+        )
+    )
+
+
+figures = {"cell_type_1": fraction_plot(("All cells", "cell_type_1"), "label", order_patient, facet=True)}
+for compartment in compartments:
+    figures[f"cell_type_2_{compartment}"] = fraction_plot((compartment, "cell_type_2"), "label", order_patient, facet=True)
+for compartment in compartments:
+    figures[f"clr_pca_cell_type_2_{compartment}"] = trajectory_plot(
+        clr_tables[("cell_type_2", compartment)], f"{compartment} (cell_type_2)"
+    )
+```
+
+```{python}
+#| output: asis
+from matplotlib.backends.backend_pdf import PdfPages
+
+print("::: {.panel-tabset}\n")
+with PdfPages(f"{figdir}/composition_figure.pdf") as pdf:
+    for name, fig in figures.items():
+        print(f"\n## {name}\n")
+        mpl_fig = fig.draw()
+        mpl_fig.savefig(f"{figdir}/{name}.pdf")
+        pdf.savefig(mpl_fig)
+        display(mpl_fig)
+        plt.close(mpl_fig)
+print("\n:::\n")
+```
+
+## A4 composite
+
+All panels on one page, drawn at twice the print size (360 × 490 mm) with the 16 pt theme, to be scaled to 50% (180 × 245 mm, 8 pt text, fits A4 with margins). The four barplots share the sample axis: patient strips only on A, sample labels and marker rows only under D. The PCA panels share the legend. Saved as `8_composition/outputs/figures/composition_A4_x2.pdf`.
+
+```{python}
+mm = 1 / 25.4  # inches per mm
+a4_x2_size = (2 * 180 * mm, 2 * 245 * mm)
+rows = []
+bar_panels = [(("All cells", "cell_type_1"), "compartment")] + [((c, "cell_type_2"), c) for c in compartments]
+for i, (key, name) in enumerate(bar_panels):
+    first, last = i == 0, i == len(bar_panels) - 1
+    top, p = fraction_parts(
+        key, "label", order_patient, facet=True,
+        strips=first, xlabels=last, markers=last, tag="ABCD"[i],
+        ylab="fraction" if first else f"{name.lower()}\nfraction", filllab=name, ybreaks=(0, 0.5, 1),
+        marker_y=(-0.09, -0.22, -0.29),  # y of the condition and colectomy rows, lower limit
+    )
+    rows += [top, p]
+# timepoint labels are left out at this size (they overlap); the arrows give the time order
+pcas = [
+    trajectory_plot(
+        clr_tables[("cell_type_2", c)], c, legend=(j == len(compartments) - 1), tag="EFG"[j], labels=False
+    )
+    for j, c in enumerate(compartments)
+]
+pca_row = pcas[0] | pcas[1] | pcas[2]
+# relative panel heights: cell numbers and fractions for A-D (D includes the marker rows), PCA row
+a4_x2 = RatioStack(rows + [pca_row], height_ratios=[1.0, 2.0, 0.8, 1.6, 0.8, 1.6, 0.8, 2.5, 4.2]) & gg.theme(
+    figure_size=a4_x2_size
+)
+mpl_fig = a4_x2.draw()
+mpl_fig.savefig(f"{figdir}/composition_A4_x2.pdf")
+display(mpl_fig)
+plt.close(mpl_fig)
+```
+
+# Save
+
+```{python}
+for level in levels:
+    counts[level].to_csv(f"{resdir}/counts_{level}.csv")
+for (subset, level), table in fractions.items():
+    table.to_csv(f"{resdir}/fractions_{level}_{subset.replace(' ', '_')}.csv")
+for (level, subset), table in clr_tables.items():
+    name = subset.replace(" ", "_")
+    table.to_csv(f"{resdir}/clr_{level}_{name}.csv")
+    pca_scores[(level, subset)].to_csv(f"{resdir}/pca_{level}_{name}.csv")
+samples.to_csv(f"{resdir}/samples.csv")
+```
+
+# Session info
+
+```{python}
+session_info.show(std_lib=True, dependencies=True)
+```
