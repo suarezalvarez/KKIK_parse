@@ -1,0 +1,327 @@
+---
+title: "Bulk co-expression modules (day 60) in the single cells"
+author: "Martín Suárez Álvarez"
+date: today
+format:
+    html:
+        embed-resources: true
+        code-fold: true
+        theme: minty
+        toc: true
+jupyter: kkik_parse
+---
+
+# Pre
+
+::: {.callout-note}
+The `uv` python interpreter lives in `~/minstallation/.venvs/KKIK_parse/bin/python`
+
+Render from the project root after `7_merge`:
+
+```bash
+quarto render 11_modules/11_modules.qmd
+```
+:::
+
+The 9 bulk RNA-seq co-expression modules (`groups_day60.csv`: gene, module; the same modules as `groups_day60_relabeled.csv` in the 10X and Multiome projects) are scored in every cell with `sc.tl.score_genes` on the log-normalised expression (`lognorm` layer): mean expression of the module genes minus the mean of a random set of control genes with matched expression. Each cell's scores are then averaged per sample and cell type (at least 10 cells).
+
+Only pre-colectomy biopsies are used (all sigmoid): the colectomy specimens (KS2015_T3, KS2015_T3_2) and the post-colectomy rectal stump samples (KS2015_T4, KS2107_T3, KS2201_T3) are left out, as in the other steps. Time is given as days from admission, recomputed from the visit and baseline dates of the cross-modality sample table; biopsies from the same day are shown as separate points.
+
+```{python}
+import os
+import anndata as ad
+import pandas as pd
+from mizani.bounds import squish
+import scanpy as sc
+import plotnine as gg
+import matplotlib.colors as mcolors
+import matplotlib.pyplot as plt
+import session_info
+
+plt.rcParams["font.sans-serif"] = "Nimbus sans"
+my_theme = gg.theme(
+    text=gg.element_text(family="Nimbus sans"),
+    panel_grid_major=gg.element_blank(),
+    panel_grid_minor=gg.element_blank(),
+    panel_border=gg.element_rect(color="black", fill="none", size=0.5 * 72.27 / 25.4),
+    panel_background=gg.element_blank(),
+    legend_text=gg.element_text(size=16),
+    legend_title=gg.element_text(size=16),
+    axis_title=gg.element_text(size=16),
+    axis_text=gg.element_text(size=16, color="black"),
+    axis_line=gg.element_blank(),
+    plot_title=gg.element_text(size=16),
+    strip_background=gg.element_blank(),
+    strip_text=gg.element_text(size=16),
+)
+tab10 = [mcolors.to_hex(c) for c in plt.cm.tab10.colors]
+step = "11_modules"
+resdir, figdir = f"{step}/outputs/files", f"{step}/outputs/figures"
+os.makedirs(resdir, exist_ok=True)
+os.makedirs(figdir, exist_ok=True)
+```
+
+# Data
+
+```{python}
+clin = pd.read_csv("../../KKIK_crossmodalities/metadata/KKIK_samples_all_modalities.csv")
+clin = clin[clin["modality"] == "scRNAseq_PARSE"].copy()
+clin["sample"] = clin["sample_id"].replace({"KS2015_T3_1": "KS2015_T3"})  # Parse sample name
+clin = clin.set_index("sample")
+clin["days"] = (pd.to_datetime(clin["visit_date"]) - pd.to_datetime(clin["baseline_date"])).dt.days
+keep = clin.index[~clin["colectomy_specimen_master"] & ~clin["after_colectomy"]]
+
+adata = sc.read_h5ad("7_merge/outputs/files/sc.h5ad")
+adata = adata[adata.obs["sample"].isin(keep)].copy()
+adata.X = adata.layers["lognorm"]
+print(adata.n_obs, "cells,", adata.obs["sample"].nunique(), "samples")
+```
+
+Module genes found in the data:
+
+```{python}
+modules = pd.read_csv("groups_day60.csv")
+modules["module"] = "M" + modules["module"].astype(str)
+modules["in_data"] = modules["gene"].isin(adata.var_names)
+modules.groupby("module")["in_data"].agg(genes="size", in_data="sum")
+```
+
+# Scores
+
+```{python}
+for m, genes in modules[modules["in_data"]].groupby("module")["gene"]:
+    sc.tl.score_genes(adata, genes.tolist(), score_name=m, random_state=0)
+module_names = sorted(modules["module"].unique(), key=lambda m: int(m[1:]))
+
+```
+
+## Projection on the UMAP
+
+All cells (UMAP of `7_merge`), colour scale clipped at the 1st and 99th percentiles; last panel: `cell_type_2` for reference. Saved as `11_modules/outputs/figures/module_umap_all.pdf`.
+
+```{python}
+sc.set_figure_params(vector_friendly=True, dpi_save=300, frameon=False)
+plt.rcParams["font.sans-serif"] = "Nimbus sans"
+plt.rcParams["pdf.fonttype"] = 42
+
+fig = sc.pl.embedding(adata, basis="umap_harmony", color=module_names + ["cell_type_2"], cmap="magma", ncols=4, vmin="p1", vmax="p99",
+                      legend_loc="on data", legend_fontsize=8, return_fig=True)
+for ax in fig.axes:
+    if ax.get_label() != "<colorbar>":
+        ax.set_aspect("equal")
+fig.savefig(f"{figdir}/module_umap_all.pdf", bbox_inches="tight")
+plt.show()
+```
+
+Each compartment on its own UMAP (`6_annotation`), with `cell_type_2` for reference. Saved as `11_modules/outputs/figures/module_umap_<compartment>.pdf`.
+
+```{python}
+compartments = ["Epithelial", "Immune", "Stromal"]
+comp_data = {}
+for comp in compartments:
+    ref = ad.read_h5ad(f"6_annotation/outputs/{comp}/files/sc.h5ad", backed="r")
+    umap = pd.DataFrame(ref.obsm["umap_harmony"], index=ref.obs_names)
+    a = adata[adata.obs_names.isin(umap.index) & (adata.obs["cell_type_1"] == comp)].copy()
+    a.obsm["umap_harmony"] = umap.loc[a.obs_names].values
+    comp_data[comp] = a
+
+    fig = sc.pl.embedding(a, basis="umap_harmony", color=["cell_type_2"] + module_names, cmap="magma", ncols=5,
+                          vmin="p1", vmax="p99", size=8, legend_loc="on data", legend_fontsize=9, return_fig=True)
+    for ax in fig.axes:
+        if ax.get_label() != "<colorbar>":
+            ax.set_aspect("equal")
+    fig.suptitle(f"{comp} ({a.n_obs:,} cells)", fontsize=16)
+    fig.savefig(f"{figdir}/module_umap_{comp}.pdf", bbox_inches="tight")
+    plt.show()
+```
+
+## Dot plot of all cells
+
+Module scores per `cell_type_2` across all cells, grouped by compartment (separated by lines): colour = mean score, scaled from 0 to 1 per module across all cell types, so it shows which compartment and cell type carry each module; dot size = fraction of cells with a positive score. Saved as `11_modules/outputs/figures/module_dotplot_all.pdf`.
+
+```{python}
+ct_order = adata.obs[["cell_type_1", "cell_type_2"]].drop_duplicates().sort_values(["cell_type_1", "cell_type_2"])
+dp = sc.pl.dotplot(adata, module_names, groupby="cell_type_2", categories_order=ct_order["cell_type_2"].tolist(),
+                   expression_cutoff=0, standard_scale="var", cmap="magma_r",
+                   colorbar_title="Mean score\n(scaled per module)", size_title="Fraction of cells\nwith score > 0", return_fig=True)
+dp.make_figure()
+ax = dp.get_axes()["mainplot_ax"]
+n = ct_order.groupby("cell_type_1", sort=False).size()
+for y in n.cumsum()[:-1]:
+    ax.axhline(y, color="black", lw=1)
+for comp, y in zip(n.index, n.cumsum() - n / 2):
+    ax.text(len(module_names) + 0.3, y, comp, va="center", ha="left", fontsize=12, rotation=270)
+dp.savefig(f"{figdir}/module_dotplot_all.pdf", bbox_inches="tight")
+plt.show()
+```
+
+## Dot plot per compartment
+
+Module scores per `cell_type_2` in each compartment: colour = mean score, scaled from 0 to 1 per module within the compartment; dot size = fraction of cells with a positive score (the score is centred on control genes, so a positive score means the module genes are above background). Saved as `11_modules/outputs/figures/module_dotplot_<compartment>.pdf`.
+
+```{python}
+for comp, a in comp_data.items():
+    dp = sc.pl.dotplot(a, module_names, groupby="cell_type_2", expression_cutoff=0, standard_scale="var",
+                       cmap="magma_r", colorbar_title="Mean score\n(scaled per module)",
+                       size_title="Fraction of cells\nwith score > 0", title=comp, return_fig=True)
+    dp.savefig(f"{figdir}/module_dotplot_{comp}.pdf", bbox_inches="tight")
+    plt.show()
+```
+
+Mean score per sample and cell type (cell types with at least 10 cells in the sample), saved as `11_modules/outputs/files/module_scores_{cell_type_1,cell_type_2}.csv`.
+
+```{python}
+obs = adata.obs[["sample", "patient_id", "patient_outcome", "timepoint", "condition", "cell_type_1", "cell_type_2"] + module_names].copy()
+obs["days"] = obs["sample"].map(clin["days"]).astype(int)
+# heatmap column label: day, plus the biopsy number when a patient has several biopsies that day
+day_label = clin.loc[obs["sample"].unique()].assign(n=lambda x: x.groupby(["patient_id", "days"])["days"].transform("size"),
+                                  label=lambda x: "d" + x["days"].astype(str) + x.index.to_series().where(x["n"] > 1, "").str.extract(r"_T\d(_\d)$", expand=False).fillna(""))["label"]
+obs["day_label"] = obs["sample"].map(day_label)
+obs["patient"] = obs["patient_id"].astype(str) + "\n(" + obs["patient_outcome"].map({"Responder": "R", "Non-responder": "NR"}).astype(str) + ")"
+sample_cols = ["sample", "patient", "days", "day_label", "timepoint", "condition"]
+
+scores = {}
+for level in ["cell_type_1", "cell_type_2"]:
+    g = obs.groupby(sample_cols + [level], observed=True)
+    mean = g[module_names].mean().join(g.size().rename("n_cells")).reset_index()
+    mean = mean[mean["n_cells"] >= 10]
+    mean.to_csv(f"{resdir}/module_scores_{level}.csv", index=False)
+    scores[level] = mean.melt(id_vars=sample_cols + [level, "n_cells"], value_vars=module_names, var_name="module", value_name="score")
+    scores[level]["module"] = pd.Categorical(scores[level]["module"], module_names)
+
+# patients ordered responders first; patient colours: tab10 without blue and red (condition colours)
+patients = sorted(obs["patient"].unique(), key=lambda p: ("NR" in p, p))  # labels "patient\n(R/NR)"
+patient_colors = dict(zip(patients, [c for i, c in enumerate(tab10) if i not in (0, 3)]))
+```
+
+## By compartment
+
+Mean score per sample in each compartment (`cell_type_1`), by days from admission. Colour = patient, shape = condition; lines join the daily means of each patient. Saved as `11_modules/outputs/figures/module_scores_cell_type_1.pdf`.
+
+```{python}
+#| fig-width: 14
+#| fig-height: 24
+d = scores["cell_type_1"].assign(patient=lambda x: pd.Categorical(x["patient"], patients))
+d_mean = d.groupby(["patient", "days", "cell_type_1", "module"], observed=True)["score"].mean().reset_index()
+p = (
+    gg.ggplot(d, gg.aes("days", "score", color="patient"))
+    + gg.geom_line(gg.aes(group="patient"), data=d_mean, size=0.8)
+    + gg.geom_point(gg.aes(shape="condition"), size=3)
+    + gg.facet_grid("module ~ cell_type_1", scales="free_y")
+    + gg.scale_color_manual(values=patient_colors, breaks=patients)
+    + gg.scale_shape_manual(values={"Inflamed": "o", "Non-inflamed": "s"})
+    + gg.labs(x="Days from admission", y="Mean module score", color="Patient", shape="Condition")
+    + my_theme
+    + gg.theme(figure_size=(14, 24))
+)
+p.save(f"{figdir}/module_scores_cell_type_1.pdf", verbose=False)
+p
+```
+
+## By cell type
+
+One heatmap per module: mean score per sample (columns, grouped by patient and ordered by days from admission; `d12_1`, `d12_2` = two biopsies on day 12) and `cell_type_2` (rows, grouped by compartment). Scores are centred on the mean of each cell type across samples, so the colours show how the module changes between samples within a cell type; the raw means are in the csv. The square under each column gives the condition. Saved as `11_modules/outputs/figures/module_scores_cell_type_2_<module>.pdf`.
+
+```{python}
+ct2 = obs[["cell_type_1", "cell_type_2"]].drop_duplicates().sort_values(["cell_type_1", "cell_type_2"])
+d = scores["cell_type_2"].merge(ct2, on="cell_type_2")
+d["centred"] = d["score"] - d.groupby(["module", "cell_type_2"], observed=True)["score"].transform("mean")
+d["patient"] = pd.Categorical(d["patient"], patients)
+d["cell_type_2"] = pd.Categorical(d["cell_type_2"], ct2["cell_type_2"][::-1].tolist())
+d["day_label"] = pd.Categorical(d["day_label"], d.sort_values(["days", "day_label"])["day_label"].unique())
+cond = d[sample_cols].drop_duplicates().assign(cell_type_1="Condition", cell_type_2=" ")
+
+
+def module_heatmap(m):
+    dm = d[d["module"] == m]
+    lim = dm["centred"].abs().quantile(0.98)
+    return (
+        gg.ggplot(dm, gg.aes("day_label", "cell_type_2"))
+        + gg.geom_tile(gg.aes(fill="centred"))
+        + gg.geom_point(gg.aes(color="condition"), data=cond, shape="s", size=5)
+        + gg.facet_grid("cell_type_1 ~ patient", scales="free", space="free")
+        + gg.scale_fill_distiller(type="div", palette="RdBu", limits=(-lim, lim), oob=squish)
+        + gg.scale_color_manual(values={"Inflamed": tab10[3], "Non-inflamed": tab10[0]})
+        + gg.labs(x="Days from admission", y="", fill=f"{m} score\n(centred)", color="Condition", title=m)
+        + my_theme
+        + gg.theme(axis_text_x=gg.element_text(rotation=90, size=16, color="black"), strip_text_y=gg.element_text(angle=0, size=16), figure_size=(20, 10))
+    )
+
+
+for m in module_names:
+    p = module_heatmap(m)
+    p.save(f"{figdir}/module_scores_cell_type_2_{m}.pdf", verbose=False)
+    p.show()
+```
+
+# Association with Mayo and albumin
+
+Spearman correlation of the mean module score per sample and cell type with the endoscopic Mayo sub-score of the biopsied segment (sigmoid) and serum albumin of the visit, as in `8_composition`:
+
+- **Across samples**: all biopsies with a value.
+- **Within patients**: score and clinical value centred on the patient mean (patients with at least 2 biopsies with a value), so only changes within a patient count.
+
+Exploratory: 5-22 samples per test, 2-8 patients. p-values are BH-adjusted within each level, clinical variable and analysis (all cell types x modules of one heatmap panel); `*` padj < 0.05, `**` < 0.01, `***` < 0.001. Grey tiles: fewer than 5 samples. Saved as `11_modules/outputs/files/module_vs_mayo_albumin.csv` and `11_modules/outputs/figures/module_vs_mayo_albumin_{cell_type_1,cell_type_2}.pdf`.
+
+```{python}
+from scipy.stats import spearmanr, false_discovery_control
+
+clin["Mayo"] = pd.to_numeric(clin["endo_desc_sigmoid"], errors="coerce")
+clin_vars = ["Mayo", "albumin"]
+rows = []
+for level in ["cell_type_1", "cell_type_2"]:
+    s = scores[level].join(clin[clin_vars], on="sample").join(clin["patient_id"], on="sample")
+    for (ct, m), g in s.groupby([level, "module"], observed=True):
+        for v in clin_vars:
+            g2 = g.dropna(subset=[v])
+            w = g2[g2.groupby("patient_id")[v].transform("size") >= 2]
+            w = w.assign(**{c: w[c] - w.groupby("patient_id")[c].transform("mean") for c in ["score", v]})
+            for analysis, x in [("across", g2), ("within", w)]:
+                rho, p = spearmanr(x["score"], x[v]) if len(x) >= 5 and x[v].nunique() > 1 else (float("nan"), float("nan"))
+                rows.append(dict(level=level, cell_type=ct, module=m, variable=v, analysis=analysis, rho=rho, p=p,
+                                 n_samples=len(x), n_patients=x["patient_id"].nunique()))
+cor = pd.DataFrame(rows)
+ok = cor["p"].notna()
+cor.loc[ok, "padj"] = cor[ok].groupby(["level", "variable", "analysis"])["p"].transform(lambda p: false_discovery_control(p, method="bh"))
+cor = cor.merge(ct2.rename(columns={"cell_type_2": "cell_type", "cell_type_1": "compartment"}), on="cell_type", how="left")
+cor["compartment"] = cor["compartment"].fillna(cor["cell_type"])
+cor.to_csv(f"{resdir}/module_vs_mayo_albumin.csv", index=False)
+
+
+def plot_module_cor(level, height):
+    df = cor[cor["level"] == level].copy()
+    df["column"] = pd.Categorical(df["variable"] + ", " + df["analysis"], [f"{v}, {a}" for v in clin_vars for a in ["across", "within"]])
+    df["module"] = pd.Categorical(df["module"], module_names)
+    df["cell_type"] = pd.Categorical(df["cell_type"], sorted(df["cell_type"].unique(), reverse=True))
+    df["star"] = pd.cut(df["padj"], [0, 0.001, 0.01, 0.05, 1], labels=["***", "**", "*", ""], include_lowest=True).astype(str).replace("nan", "")
+    facet = "compartment ~ column" if level == "cell_type_2" else ". ~ column"
+    p = (
+        gg.ggplot(df, gg.aes("module", "cell_type", fill="rho"))
+        + gg.geom_tile(color="white")
+        + gg.geom_text(gg.aes(label="star"), size=16, va="center")
+        + gg.scale_fill_cmap("RdBu_r", limits=(-1, 1))
+        + gg.facet_grid(facet, scales="free_y", space="free_y")
+        + gg.labs(x="", y="", fill="Spearman rho")
+        + my_theme
+        + gg.theme(axis_text_x=gg.element_text(rotation=90, size=16, color="black"), strip_text_y=gg.element_text(angle=0, size=16), figure_size=(20, height))
+    )
+    p.save(f"{figdir}/module_vs_mayo_albumin_{level}.pdf", verbose=False)
+    p.show()
+
+
+plot_module_cor("cell_type_1", 4)
+plot_module_cor("cell_type_2", 10)
+```
+
+Associations with padj < 0.1:
+
+```{python}
+cor[cor["padj"] < 0.1].sort_values(["analysis", "variable", "padj"])[
+    ["analysis", "variable", "level", "cell_type", "module", "rho", "p", "padj", "n_samples", "n_patients"]].round(3)
+```
+
+# Session info
+
+```{python}
+session_info.show(std_lib=True, dependencies=True)
+```

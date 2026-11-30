@@ -1,0 +1,70 @@
+Fri Nov 27 01:20:16 PM CET 2026
+== 9_mcastra_mofa_immune_comp_centred
+
+Starting kkik_parse kernel...[IPKernelApp] WARNING | Kernel is running over TCP without encryption. All communication (including code and outputs) is sent in plain text and is susceptible to eavesdropping. Use IPC transport or launch with kernel manager-provisioned CurveZMQ keys to enable transport encryption.
+Done
+
+Executing '9_mcastra_mofa_immune_comp_centred.quarto_ipynb'
+  Cell 1/33: ''...Done
+  Cell 2/33: ''...Done
+  Cell 3/33: ''...Done
+  Cell 4/33: ''...Done
+  Cell 5/33: ''...Done
+  Cell 6/33: ''...Done
+  Cell 7/33: ''...Done
+  Cell 8/33: ''...Done
+  Cell 9/33: ''...Done
+  Cell 10/33: ''...Done
+  Cell 11/33: ''...Done
+  Cell 12/33: ''...Done
+  Cell 13/33: ''...Done
+  Cell 14/33: ''...Done
+  Cell 15/33: ''...Done
+  Cell 16/33: ''...Done
+  Cell 17/33: ''...Done
+  Cell 18/33: ''...Done
+  Cell 19/33: ''...Done
+  Cell 20/33: ''...Done
+  Cell 21/33: ''...Done
+  Cell 22/33: ''...Done
+  Cell 23/33: ''...Done
+  Cell 24/33: ''...Done
+  Cell 25/33: ''...Done
+  Cell 26/33: ''...Done
+  Cell 27/33: ''...Done
+  Cell 28/33: ''...Done
+  Cell 29/33: ''...Done
+  Cell 30/33: ''...Done
+  Cell 31/33: ''...Done
+  Cell 32/33: ''...Done
+  Cell 33/33: ''...Done
+
+[1mpandoc [22m
+  to: html
+  output-file: 9_mcastra_mofa_immune_comp_centred.html
+  standalone: true
+  embed-resources: true
+  section-divs: true
+  html-math-method: mathjax
+  wrap: none
+  default-image-extension: png
+  toc: true
+  variables: {}
+  
+[1mmetadata[22m
+  document-css: false
+  link-citations: true
+  date-format: long
+  lang: en
+  engines:
+    - path: /home/marsua/minstallation/miniforge3/share/quarto/extension-subtrees/julia-engine/_extensions/julia-engine/julia-engine.js
+  title: Immune multicellular factors within patients (mc-ASTRA, MOFA, patient-centred)
+  author: Martín Suárez Álvarez
+  date: today
+  jupyter: kkik_parse
+  theme: minty
+  
+Output created: 9_mcastra_mofa_immune_comp_centred.html
+
+EXIT: 0
+Fri Nov 27 01:21:54 PM CET 2026

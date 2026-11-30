@@ -1,0 +1,382 @@
+---
+title: "Immune multicellular factors with a composition view (mc-ASTRA, MOFA)"
+author: "Martín Suárez Álvarez"
+date: today
+format:
+    html:
+        embed-resources: true
+        code-fold: true
+        theme: minty
+        toc: true
+jupyter: kkik_parse
+---
+
+# Pre
+
+::: {.callout-note}
+The `uv` python interpreter lives in `~/minstallation/.venvs/KKIK_parse/bin/python`
+
+Render from the project root after `7_merge`:
+
+```bash
+quarto render 9_mcastra/9_mcastra_mofa_immune_comp.qmd
+```
+:::
+
+Same model as `9_mcastra_mofa_immune.qmd` (immune cells, `cell_type_2` pseudobulk views, same settings), plus a **composition view**: the CLR-transformed proportions of the immune `cell_type_2` types within the immune compartment of each sample (as in the [spatiotemporal tutorial](https://saezlab.github.io/mc-astra/notebooks/Spatiotemporal_notebook/)). Modelling the proportions explicitly lets each factor be read by where its variance is: in the composition view only (a change in cell proportions), in the composition and the expression views (proportions and cell states change together), or in the expression views only (a change of cell state, not of proportions). The aim is the last kind: expression programs, possibly specific to one cell type, that change within patients with Mayo or albumin. Follows the [Get started (MOFA) tutorial](https://saezlab.github.io/mc-astra/notebooks/GetStarted_MOFA/). Each sample is one observation and each immune cell type one view, with its pseudobulk counts in the sample. MOFA learns factors of coordinated expression changes across the immune cell types.
+
+Changes from the tutorial: `sample` is the biosample and `cell_type_2` the cell type; pseudobulks are summed from the raw counts, which are in the `counts` layer here (`.X` is normalised); samples need at least 2 views (as in the compartment model; tutorial: 5 views); the ligand-receptor section (LIANA+) is left out.
+
+Following the cross-modality design notes (`../../KKIK_crossmodalities/HARMONIZATION.md`, section 9):
+
+- Clinical variables come from `../../KKIK_crossmodalities/metadata/KKIK_samples_all_modalities.csv` (sample metadata source of truth).
+- Resection specimens (`colectomy_specimen_master`: KS2015_T3, KS2015_T3_2) and post-colectomy rectal stump samples (`after_colectomy`: KS2015_T4, KS2107_T3, KS2201_T3) are excluded.
+- The model is fitted without clinical variables; factors are then tested against condition, the endoscopic Mayo sub-score of the biopsied segment, serum albumin and days from admission, with **patient as a random effect** (linear mixed model), so that associations rest on variation within patients.
+- Immunoglobulin genes (IGH/IGK/IGL, JCHAIN) are removed from all views except the plasma cells (PC_*), where they are mostly ambient plasma cell transcripts. This includes B cells, which express their own immunoglobulin, but at levels far below the ambient plasma cell signal.
+
+```{python}
+import warnings
+warnings.filterwarnings("ignore", category=FutureWarning)
+warnings.filterwarnings("ignore", category=UserWarning)
+warnings.filterwarnings("ignore", category=RuntimeWarning)
+warnings.filterwarnings("ignore", category=SyntaxWarning)
+
+import mc_astra as mca
+import scanpy as sc
+import numpy as np
+import decoupler as dc
+import math
+import mofaflex as mf
+import mudata as md
+import pandas as pd
+import matplotlib.pyplot as plt
+import re
+import session_info
+
+plt.rcParams["font.sans-serif"] = "Nimbus sans"
+plt.rcParams["font.family"] = "sans-serif"
+```
+
+# Data
+
+Clinical variables per sample. All kept biopsies are from the sigmoid colon, so the per-biopsy Mayo score is the sigmoid (`endo_desc_sigmoid`) sub-score. Albumin is measured per visit (same-day biopsies share it). Days from admission are recomputed from the dates (the `days_from_baseline` column has errors, see FINDINGS.md).
+
+```{python}
+clin = pd.read_csv("../../KKIK_crossmodalities/metadata/KKIK_samples_all_modalities.csv")
+clin = clin[clin["modality"] == "scRNAseq_PARSE"].copy()
+clin["sample"] = clin["sample_id"].replace({"KS2015_T3_1": "KS2015_T3"})  # Parse sample name
+clin["mayo_segment"] = pd.to_numeric(clin["endo_desc_sigmoid"], errors="coerce")
+clin["days_from_admission"] = (pd.to_datetime(clin["visit_date"]) - pd.to_datetime(clin["baseline_date"])).dt.days
+clin = clin.set_index("sample")
+keep = clin.index[~clin["colectomy_specimen_master"] & ~clin["after_colectomy"]]
+assert (clin.loc[keep, "region"] == "sigmoid_colon").all()
+```
+
+Annotated immune cells (`7_merge`) of the kept samples.
+
+```{python}
+adata = sc.read_h5ad("7_merge/outputs/files/sc.h5ad")
+adata = adata[adata.obs["sample"].isin(keep) & (adata.obs["cell_type_1"] == "Immune")].copy()
+adata.obs = adata.obs.join(clin[["mayo_segment", "albumin", "days_from_admission"]], on="sample")
+print(adata.obs["sample"].nunique(), "samples,", adata.obs["patient_id"].nunique(), "patients")
+display(clin.loc[sorted(adata.obs["sample"].unique()), ["patient_id", "inflammation", "mayo_segment", "mayo_endoscopic_score", "albumin", "days_from_admission"]])
+sc.pl.embedding(adata, basis="umap_harmony", color=["condition", "cell_type_2", "patient_outcome", "patient_id"], frameon=False, ncols=2)
+```
+
+# Build multicellular views from pseudobulked samples
+
+```{python}
+metadata = mca.up.extract_metadata_from_obs(obs=adata.obs, groupby="sample", sort=False)
+pdata = dc.pp.pseudobulk(adata, sample_col="sample", groups_col="cell_type_2", layer="counts")
+```
+
+## Background genes of each cell type
+
+Marker genes of the other immune cell types detected in a view (contamination), removed from the views before fitting.
+
+```{python}
+contaminants_dict = mca.up.get_contaminant_genes(pdata,
+                      view_group="cell_type_2",
+                      min_count=10,
+                      min_total_count=20,
+                      large_n=10,
+                      min_prop=0.4,
+                      lfc_threshold=3,
+                      p_threshold=0.001)
+{ct: len(genes) for ct, genes in contaminants_dict.items()}
+```
+
+```{python}
+pdata.obs = pdata.obs.set_index("sample", drop=False)
+pdata.obs.index.name = None
+
+anndata_dict = mca.up.split_anndata_by_celltype(pdata=pdata, grouping="cell_type_2")
+
+for _cell_type, adata_raw in anndata_dict.items():
+    adata_raw.var["total_counts"] = np.asarray(adata_raw.X.sum(axis=0)).ravel()
+```
+
+## Filtering thresholds
+
+Number of cells and counts of each pseudobulk profile (Myeloid):
+
+```{python}
+dc.pl.filter_samples(anndata_dict["Myeloid"], groupby=["condition"], min_cells=20, min_counts=1000, figsize=(4, 4))
+plt.gcf().suptitle("Myeloid", fontsize=14, fontweight="bold")
+plt.show()
+```
+
+```{python}
+mca.up.filt.filter_anndata_by_ncells(anndata_dict, min_cells=20)
+```
+
+Samples per view (at least 40% of the samples):
+
+```{python}
+n_samples = len(metadata.index)
+min_samples = math.trunc(n_samples * 0.4)
+mca.pl.plot_view_samples(anndata_dict, min_samples=min_samples)
+```
+
+```{python}
+mca.up.filt.filter_views_by_samples(anndata_dict, min_rows=min_samples)
+```
+
+## Gene filtering
+
+```{python}
+dc.pl.filter_by_expr(anndata_dict["Myeloid"], min_count=20, min_total_count=20, large_n=0, min_prop=0.4)
+plt.gcf().suptitle("Myeloid", fontsize=14, fontweight="bold")
+plt.show()
+```
+
+```{python}
+mca.up.filt.filter_genes_byexpr(anndata_dict, min_count=20, min_prop=0.4)
+mca.up.filt.filter_views_by_genes(anndata_dict, min_genes_per_view=100)
+mca.up.filt.filter_samples_by_coverage(anndata_dict, threshold=0, min_prop=0.90)
+mca.up.filt.filter_views_by_samples(anndata_dict, min_rows=min_samples)
+mca.up.utils.save_raw_counts(anndata_dict, layer_name="raw_counts")
+mca.up.norm_log(anndata_dict, target_sum=1e6, exclude_highly_expressed=False, max_value=None, center=True)
+mca.up.filter_hvgs(anndata_dict, groupby=None, ngroups_cut=None)
+mca.up.filter_smpls_by_nview(anndata_dict, min_views=2)  # 3 views only (tutorial: 5)
+```
+
+Remove the background genes, plus the immunoglobulin genes from the views other than plasma cells:
+
+```{python}
+ig_genes = [g for g in pdata.var_names if re.match(r"^(IG[HKL][VJ]|IG[KL]C|IGH[AGME]\d?$|IGHD$|JCHAIN$)", g)]
+for view in [v for v in contaminants_dict if not v.startswith("PC_")]:
+    contaminants_dict[view] = list(set(contaminants_dict[view]) | set(ig_genes))
+contaminants_dict = {ct: values for ct, values in contaminants_dict.items() if ct in anndata_dict.keys()}
+mca.up.filter_genes_by_celltype(anndata_dict, contaminants_dict)
+anndata_dict
+```
+
+# Composition view
+
+CLR-transformed proportions of the immune cell types (`cell_type_2`) within the immune compartment of each sample, computed by `mca.up.get_cell_props` (zeros replaced multiplicatively before the CLR). Cell types with at least 5 cells in at least half of the samples are kept, so that the zero replacement does not drive the values. Each feature is then centred and scaled like the expression views.
+
+```{python}
+n_ct = adata.obs.groupby(["sample", "cell_type_2"], observed=True).size().unstack(fill_value=0)
+comp_types = n_ct.columns[(n_ct >= 5).mean() >= 0.5].tolist()
+print("kept:", comp_types)
+print("dropped:", n_ct.columns.difference(comp_types).tolist())
+sub = adata[adata.obs["cell_type_2"].isin(comp_types)].copy()
+sub.obs["sample"] = sub.obs["sample"].astype(str)
+sub.obs["cell_type_2"] = sub.obs["cell_type_2"].astype(str)
+comp = mca.up.get_cell_props(sub, "sample", "cell_type_2", metadata)
+comp.X = np.array(comp.X, dtype=float)  # writable copy (read-only from get_cell_props)
+sc.pp.scale(comp)
+anndata_dict["composition"] = comp
+comp
+```
+
+# Fit the multicellular factor model
+
+```{python}
+mca.up.utils.append_view_to_var(anndata_dict)
+
+mdata = md.MuData(anndata_dict)
+
+model = mf.terms.MofaFlex(n_factors=5, weight_prior="SpikeSlab", init_factors="pca")
+model.fit(mdata, seed=42, save_path=False, lr=0.01, early_stopper_patience=1000, likelihoods="Normal")
+```
+
+```{python}
+amodel = mca.down.model_to_anndata(
+    anndata_dict=anndata_dict,
+    metadata=metadata,
+    model=model,
+)
+```
+
+# Sources of variability
+
+Association of the factor scores with the sample covariates: linear mixed model with patient as random effect (`statistic` = t value of the fixed effect), BH-adjusted over the 5 factors. Patient itself is tested with an ANOVA, to show which factors are patient traits. Patient outcome is a patient-level variable, so with patient as random effect it is tested on 8 patients.
+
+```{python}
+covars = {
+    "condition": "categorical",
+    "mayo_segment": "continuous",
+    "albumin": "continuous",
+    "days_from_admission": "continuous",
+    "patient_outcome": "categorical",
+}
+stats = {
+    v: mca.down.get_associations(amodel, test_variable=v, test_type=t, random_effect="patient_id")
+    for v, t in covars.items()
+}
+stats["patient_id"] = mca.down.get_associations(amodel, test_variable="patient_id", test_type="categorical", random_effect=None)
+pd.concat(stats, names=["variable"]).droplevel(1).round(3)
+```
+
+```{python}
+all_assocs = pd.DataFrame({v: s.set_index("feature")["adj_p_value"] for v, s in stats.items()})
+mca.pl.plot_pval_tiles(all_assocs, title="MOFA 5 factors - adjusted p-values (patient random effect)", star_threshold=0.05)
+plt.show()
+```
+
+```{python}
+sc.pl.violin(amodel, amodel.var_names.tolist(), groupby="condition", rotation=90, size=3, dodge=False)
+```
+
+Variance explained by each factor in each view:
+
+```{python}
+mf.pl.variance_explained(model)
+```
+
+Factor overview: variance explained (R², %) per view, and the within-patient association with Mayo and albumin (t value and p of the mixed model). A factor is called **expression-specific** when it explains less than 2% of the composition view while explaining more than that in at least one expression view; its within-patient changes are then not a change in cell proportions.
+
+```{python}
+r2 = model.get_r2("term", ordered=True)
+r2 = r2.pivot_table(index="component", columns="view", values="R2", aggfunc="sum") * 100
+r2.index = r2.index.str.replace(" ", "")  # "Factor 1" -> "Factor1", as in the association tables
+expr_views = [v for v in r2.columns if v != "composition"]
+overview = r2[["composition"] + expr_views].round(1)
+overview["type"] = np.select(
+    [(overview["composition"] < 2) & (overview[expr_views].max(axis=1) >= 2), overview[expr_views].max(axis=1) < 2],
+    ["expression-specific", "composition only"],
+    "composition + expression",
+)
+for v in ["mayo_segment", "albumin"]:
+    st = stats[v].set_index("feature")
+    overview[f"{v} t"] = st["statistic"].round(2)
+    overview[f"{v} p"] = st["p_value"].round(3)
+overview["patient p (ANOVA)"] = stats["patient_id"].set_index("feature")["p_value"].round(3)
+overview
+```
+
+Variance of each view associated with Mayo and albumin (factors with p < 0.05):
+
+```{python}
+pd.DataFrame({v: pd.concat(mca.down.calc_total_variance(amodel, stats[v], pval_thrs=0.05)) for v in ["mayo_segment", "albumin"]})
+```
+
+# Characterise the factor associated with Mayo or albumin
+
+The expression-specific factor with the strongest within-patient association with Mayo or albumin (if no factor is expression-specific, the factor with the strongest association overall):
+
+```{python}
+clin_stats = pd.concat([stats[v].assign(variable=v) for v in ["mayo_segment", "albumin"]]).sort_values("p_value")
+specific = overview.index[overview["type"] == "expression-specific"]
+candidates = clin_stats[clin_stats["feature"].isin(specific)] if len(specific) else clin_stats
+sel_factor = candidates["feature"].iloc[0]
+print(sel_factor, "-", overview.loc[sel_factor, "type"])
+candidates.head(4)
+```
+
+Factor scores against Mayo and albumin, coloured by patient:
+
+```{python}
+for v in ["mayo_segment", "albumin"]:
+    sc.pl.scatter(amodel, x=v, y=sel_factor, color="patient_id", size=100)
+```
+
+Gene loadings per view, and PROGENy pathway activities inferred from them:
+
+```{python}
+gene_loadings = pd.DataFrame(amodel.varm["gene_loadings"], columns=amodel.uns["gene_loadings_columns"])
+gene_loadings.index = amodel.var.index.to_list()
+gene_loadings = mca.down.split_by_view(gene_loadings)
+comp_loadings = gene_loadings.pop("composition")  # cell type weights, not genes
+comp_loadings.loc[[sel_factor]].T.round(2)
+```
+
+```{python}
+progeny = dc.op.progeny(organism="human", top=500)
+mcp_pws = mca.down.run_ulm_per_view(view_dict=gene_loadings, net=progeny)
+```
+
+```{python}
+mca.pl.plot_mcell_funcomics(
+    result_dict=mcp_pws,
+    result_key="pw_acts",
+    pval_key="pw_padj",
+    p_threshold=0.05,
+    top_n=5,
+    cmap="coolwarm",
+    figsize=(14, 3),
+    ytick_rotation=0,
+    use_var=True,
+    share_color_scale=True,
+    center=0.0,
+)
+```
+
+Loadings of the top JAK-STAT and NFkB target genes in each view:
+
+```{python}
+tnfa = progeny[progeny["source"].isin(["JAK-STAT", "NFkB"])]
+tnfa = tnfa[tnfa["weight"] > 0]
+top_genes_list = tnfa.groupby("source", group_keys=False).apply(lambda x: x.nlargest(35, "weight"))["target"].tolist()
+
+mca.pl.plot_features_per_view(df_dict=gene_loadings, features=top_genes_list, cmap="RdBu_r", figsize=(8, 3))
+```
+
+# Multicellular information networks
+
+How well the signature of one cell type (enrichment of its loadings for `sel_factor` in its pseudobulks) predicts the signatures of the others across samples (expression views only). Fitted without the patient random effect (it fails in mc-astra 0.1.0), so the network mixes within- and between-patient variation.
+
+```{python}
+MINs = mca.down.get_multicell_net(
+    test_model=amodel,
+    sel_factor=sel_factor,
+    views=expr_views,
+    random_effect=None,  # "patient_id" fails in mc-astra 0.1.0 (TypeError in the variance decomposition)
+    standardize=True,
+    drop_na=True,
+    verbose=True,
+)
+```
+
+```{python}
+graph_viz = mca.pl.plot_mcell_network(
+    df=MINs["positive"],
+    weight_col="cor_estimate",
+    abs_cutoff=0.2,
+    keep_negative=False,
+    title=f"Coordination network - {sel_factor} (positive loadings)",
+    show_edge_labels=False,
+    save_path=None,
+    reciprocal_curvature=0.3,
+    default_curvature=0.4)
+```
+
+```{python}
+mca.pl.plot_interaction_tileplot(df=MINs["positive"],
+                                  value_col="cor_estimate", row_col="target", col_col="predictor",
+                                  cluster_by="rows",
+                                  same_order_for_rows_cols=True,
+                                  fill_missing_for_clustering=0.0,
+                                  cmap="RdBu_r", center=0.0, vlim=None,
+                                  show_values=True, value_decimals=2,
+                                  figsize=(5, 4), cbar_label="Importance",
+                                  linewidth=0.5, linecolor="lightgrey", text_kwargs=None)
+```
+
+# Session info
+
+```{python}
+session_info.show(std_lib=True, dependencies=True)
+```

@@ -1,0 +1,51 @@
+Mon Nov 30 04:35:58 PM CET 2026
+== 11_modules
+
+Starting kkik_parse kernel...[IPKernelApp] WARNING | Kernel is running over TCP without encryption. All communication (including code and outputs) is sent in plain text and is susceptible to eavesdropping. Use IPC transport or launch with kernel manager-provisioned CurveZMQ keys to enable transport encryption.
+Done
+
+Executing '11_modules.quarto_ipynb'
+  Cell 1/14: ''...Done
+  Cell 2/14: ''...Done
+  Cell 3/14: ''...Done
+  Cell 4/14: ''...Done
+  Cell 5/14: ''...Done
+  Cell 6/14: ''...Done
+  Cell 7/14: ''...Done
+  Cell 8/14: ''...Done
+  Cell 9/14: ''...Done
+  Cell 10/14: ''...Done
+  Cell 11/14: ''...Done
+  Cell 12/14: ''...Done
+  Cell 13/14: ''...Done
+  Cell 14/14: ''...Done
+
+[1mpandoc [22m
+  to: html
+  output-file: 11_modules.html
+  standalone: true
+  embed-resources: true
+  section-divs: true
+  html-math-method: mathjax
+  wrap: none
+  default-image-extension: png
+  toc: true
+  variables: {}
+  
+[1mmetadata[22m
+  document-css: false
+  link-citations: true
+  date-format: long
+  lang: en
+  engines:
+    - path: /home/marsua/minstallation/miniforge3/share/quarto/extension-subtrees/julia-engine/_extensions/julia-engine/julia-engine.js
+  title: Bulk co-expression modules (day 60) in the single cells
+  author: Martín Suárez Álvarez
+  date: today
+  jupyter: kkik_parse
+  theme: minty
+  
+Output created: 11_modules.html
+
+EXIT: 0
+Mon Nov 30 04:37:04 PM CET 2026

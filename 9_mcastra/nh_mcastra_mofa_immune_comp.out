@@ -1,0 +1,69 @@
+Fri Nov 27 12:03:18 PM CET 2026
+== 9_mcastra_mofa_immune_comp
+
+Starting kkik_parse kernel...[IPKernelApp] WARNING | Kernel is running over TCP without encryption. All communication (including code and outputs) is sent in plain text and is susceptible to eavesdropping. Use IPC transport or launch with kernel manager-provisioned CurveZMQ keys to enable transport encryption.
+Done
+
+Executing '9_mcastra_mofa_immune_comp.quarto_ipynb'
+  Cell 1/32: ''...Done
+  Cell 2/32: ''...Done
+  Cell 3/32: ''...Done
+  Cell 4/32: ''...Done
+  Cell 5/32: ''...Done
+  Cell 6/32: ''...Done
+  Cell 7/32: ''...Done
+  Cell 8/32: ''...Done
+  Cell 9/32: ''...Done
+  Cell 10/32: ''...Done
+  Cell 11/32: ''...Done
+  Cell 12/32: ''...Done
+  Cell 13/32: ''...Done
+  Cell 14/32: ''...Done
+  Cell 15/32: ''...Done
+  Cell 16/32: ''...Done
+  Cell 17/32: ''...Done
+  Cell 18/32: ''...Done
+  Cell 19/32: ''...Done
+  Cell 20/32: ''...Done
+  Cell 21/32: ''...Done
+  Cell 22/32: ''...Done
+  Cell 23/32: ''...Done
+  Cell 24/32: ''...Done
+  Cell 25/32: ''...Done
+  Cell 26/32: ''...Done
+  Cell 27/32: ''...Done
+  Cell 28/32: ''...Done
+  Cell 29/32: ''...Done
+  Cell 30/32: ''...Done
+  Cell 31/32: ''...Done
+  Cell 32/32: ''...Done
+
+[1mpandoc [22m
+  to: html
+  output-file: 9_mcastra_mofa_immune_comp.html
+  standalone: true
+  embed-resources: true
+  section-divs: true
+  html-math-method: mathjax
+  wrap: none
+  default-image-extension: png
+  toc: true
+  variables: {}
+  
+[1mmetadata[22m
+  document-css: false
+  link-citations: true
+  date-format: long
+  lang: en
+  engines:
+    - path: /home/marsua/minstallation/miniforge3/share/quarto/extension-subtrees/julia-engine/_extensions/julia-engine/julia-engine.js
+  title: Immune multicellular factors with a composition view (mc-ASTRA, MOFA)
+  author: Martín Suárez Álvarez
+  date: today
+  jupyter: kkik_parse
+  theme: minty
+  
+Output created: 9_mcastra_mofa_immune_comp.html
+
+EXIT: 0
+Fri Nov 27 12:06:13 PM CET 2026

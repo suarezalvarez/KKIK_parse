@@ -84,6 +84,7 @@ from plotnine.composition import Stack
 from plotnine._mpl.gridspec import p9GridSpec
 from plotnine._mpl.layout_manager._layout_tree import RowsTree
 from mizani.breaks import breaks_extended
+from mizani.bounds import squish
 
 
 @dataclass(repr=False)
@@ -293,6 +294,7 @@ def fraction_parts(
         p
         + gg.scale_y_continuous(
             limits=(marker_y[2] if markers else 0, 1),
+            oob=squish,  # keep stacked bars whose float sum is a hair above 1
             breaks=list(ybreaks),
             expand=(0, 0, 0, 0.01),
         )
@@ -448,14 +450,15 @@ def plot_scores(scores, var_ratio, color, title):
     p.show()
 
 
-def plot_loadings(loadings, n=8):
+def loadings_plot(loadings, n=8, title=None, figure_size=(14, 6)):
+    """Top n cell types by absolute loading on PC1 and PC2."""
     rows = []
     for pc in ["PC1", "PC2"]:
         top = loadings[pc].abs().sort_values(ascending=False).head(n).index
         rows.append(pd.DataFrame({"pc": pc, "cell_type": top, "loading": loadings.loc[top, pc].values}))
     df = pd.concat(rows)
     df["cell_type"] = pd.Categorical(df["cell_type"], categories=df.sort_values("loading")["cell_type"].unique())
-    (
+    return (
         gg.ggplot(df, gg.aes(x="cell_type", y="loading", fill="loading > 0"))
         + gg.geom_col()
         + gg.scale_fill_manual(values=[tab10[0], tab10[3]])
@@ -466,11 +469,15 @@ def plot_loadings(loadings, n=8):
         + gg.theme(
             strip_background=gg.element_blank(),
             strip_text=gg.element_text(size=16),
-            figure_size=(14, 6),
+            figure_size=figure_size,
             legend_position="none",
         )
-        + gg.labs(x="", y="loading")
-    ).show()
+        + gg.labs(x="", y="loading", title=title)
+    )
+
+
+def plot_loadings(loadings, n=8):
+    loadings_plot(loadings, n).show()
 ```
 
 ```{python}
@@ -512,13 +519,308 @@ for level in ["cell_type_2", "cell_type_3"]:
 print("\n:::\n")
 ```
 
+## Association with Mayo and albumin
+
+Spearman correlation of the CLR-transformed proportions (within compartment) with the endoscopic Mayo sub-score and serum albumin. Clinical values come from the cross-modality sample table (`../../KKIK_crossmodalities/metadata/KKIK_samples_all_modalities.csv`): Mayo is the sub-score of the biopsied segment (all biopsies used are sigmoid), albumin the value of the visit (same-day biopsies share it). Only pre-colectomy biopsies are used: colectomy specimens and post-colectomy stump samples are excluded.
+
+- **Across samples**: all biopsies with a value; mixes differences between patients with changes within a patient.
+- **Within patients**: proportions and clinical values centred on the patient mean (patients with at least 2 biopsies with a value), so only changes within a patient count.
+
+Numbers are rho; `*` marks unadjusted p < 0.05 (many tests, small n: exploratory).
+
+```{python}
+from scipy.stats import spearmanr
+
+clin = pd.read_csv("../../KKIK_crossmodalities/metadata/KKIK_samples_all_modalities.csv")
+clin = clin[clin["modality"] == "scRNAseq_PARSE"].copy()
+clin["sample"] = clin["sample_id"].replace({"KS2015_T3_1": "KS2015_T3"})  # Parse sample name
+clin = clin.set_index("sample")
+clin["Mayo"] = pd.to_numeric(clin["endo_desc_sigmoid"], errors="coerce")
+biopsies = clin.index[~clin["colectomy_specimen_master"] & ~clin["after_colectomy"]].intersection(samples.index)
+assert (clin.loc[biopsies, "region"] == "sigmoid_colon").all()
+
+rows = []
+for level in ["cell_type_2", "cell_type_3"]:
+    for compartment in compartments:
+        table = clr_tables[(level, compartment)].loc[biopsies]
+        for var in ["Mayo", "albumin"]:
+            x = clin.loc[biopsies, var].dropna()
+            y = table.loc[x.index]
+            pid = samples.loc[x.index, "patient_id"]
+            multi = pid.map(pid.value_counts()) > 1
+            versions = {
+                "across samples": (x, y),
+                "within patients": (
+                    (x - x.groupby(pid).transform("mean"))[multi],
+                    (y - y.groupby(pid).transform("mean"))[multi],
+                ),
+            }
+            for analysis, (xx, yy) in versions.items():
+                for ct in table.columns:
+                    rho, p = spearmanr(xx, yy[ct])
+                    rows.append(
+                        {"level": level, "compartment": compartment, "cell_type": ct, "variable": var,
+                         "analysis": analysis, "n": len(xx), "rho": rho, "p": p}
+                    )
+clin_cor = pd.DataFrame(rows)
+clin_cor.to_csv(f"{resdir}/clr_vs_mayo_albumin.csv", index=False)
+clin_cor.groupby(["variable", "analysis"])["n"].first()
+```
+
+```{python}
+#| output: asis
+columns = [f"{v}\n{a}" for v in ["Mayo", "albumin"] for a in ["across samples", "within patients"]]
+
+
+def plot_clin_cor(level, height):
+    df = clin_cor[clin_cor["level"] == level].copy()
+    df["column"] = pd.Categorical(df["variable"] + "\n" + df["analysis"], categories=columns)
+    df["label"] = df["rho"].round(2).astype(str).replace("nan", "") + np.where(df["p"] < 0.05, "*", "")
+    df["cell_type"] = pd.Categorical(df["cell_type"], categories=sorted(df["cell_type"].unique(), reverse=True))
+    p = (
+        gg.ggplot(df, gg.aes(x="column", y="cell_type", fill="rho"))
+        + gg.geom_tile(color="white")
+        + gg.geom_text(gg.aes(label="label"), size=12)
+        + gg.scale_fill_cmap("RdBu_r", limits=(-1, 1))
+        + gg.facet_grid("compartment ~ .", scales="free_y", space="free_y")
+        + gg.theme_bw()
+        + my_theme
+        + gg.theme(strip_background=gg.element_blank(), strip_text=gg.element_text(size=16), figure_size=(12, height))
+        + gg.labs(x="", y="", fill="Spearman rho", title=f"{level}, CLR within compartment")
+    )
+    os.makedirs(f"{step}/outputs/figures", exist_ok=True)
+    p.save(f"{step}/outputs/figures/clr_vs_mayo_albumin_{level}.pdf", verbose=False)
+    p.show()
+
+
+print("::: {.panel-tabset}\n")
+for level, height in [("cell_type_2", 9), ("cell_type_3", 16)]:
+    print(f"\n### {level}\n")
+    plot_clin_cor(level, height)
+print("\n:::\n")
+```
+
+### Plasma cells vs Mayo and albumin
+
+Fraction of immune cells that are IgA or IgG plasma cells (`cell_type_2`), and their subtypes (`cell_type_3`), against Mayo and albumin, in the same pre-colectomy biopsies. Fractions of immune cells rather than of plasma cells, so that IgA and IgG are not forced to mirror each other. Colour: patient; shape: condition. Mayo values are jittered horizontally. Each panel gives Spearman rho across samples and within patients (centred on the patient mean), as in the heatmaps. Saved as `8_composition/outputs/figures/pc_fraction_vs_clinical.pdf` and `pc_subtype_fraction_vs_clinical.pdf`.
+
+The second version shows the within-patient relationship directly, as tested in the heatmaps: CLR-transformed proportions within the immune compartment and the clinical value, both centred on the patient mean (patients with at least 2 biopsies with a value). Each patient becomes a cloud around (0, 0); differences between patients (e.g. the low IgA of KS2208) are removed. Saved as `pc_clr_centred_vs_clinical.pdf` and `pc_subtype_clr_centred_vs_clinical.pdf`.
+
+```{python}
+# patient colours: tab10 without its blue and red (condition colours), as in the PCA plots
+patient_colors = dict(zip(samples["patient_id"].unique(), [c for i, c in enumerate(tab10) if i not in (0, 3)]))
+immune_n = counts["cell_type_1"]["Immune"]
+
+
+def fmt_p(p):
+    return "p < 0.001" if p < 0.001 else f"p {p:.3f}"
+
+
+def pc_vs_clinical(level, cell_types, figure_size, centred=False):
+    if centred:  # CLR within the immune compartment
+        frac = clr_tables[(level, "Immune")][cell_types].loc[biopsies]
+    else:  # fraction of immune cells
+        frac = counts[level][cell_types].div(immune_n, axis=0).loc[biopsies]
+    df = (
+        frac.join(clin.loc[biopsies, ["Mayo", "albumin"]])
+        .join(samples[["patient_id", "condition"]])
+        .melt(id_vars=["patient_id", "condition", "Mayo", "albumin"], var_name="cell_type", value_name="fraction")
+        .melt(id_vars=["patient_id", "condition", "cell_type", "fraction"], var_name="variable", value_name="value")
+        .dropna(subset=["value"])
+    )
+    if centred:
+        # patients with at least 2 values; both axes centred on the patient mean, per panel
+        df = df[df.groupby(["cell_type", "variable"])["patient_id"].transform(lambda x: x.map(x.value_counts())) > 1].copy()
+        for col in ["value", "fraction"]:
+            df[col] = df[col] - df.groupby(["cell_type", "variable", "patient_id"])[col].transform("mean")
+    # Spearman rho per panel, across samples and within patients
+    labels = []
+    for (ct, var), d in df.groupby(["cell_type", "variable"]):
+        rho, p = spearmanr(d["value"], d["fraction"])
+        multi = d["patient_id"].map(d["patient_id"].value_counts()) > 1
+        c = d[multi]
+        rho_w, p_w = spearmanr(
+            c["value"] - c.groupby("patient_id")["value"].transform("mean"),
+            c["fraction"] - c.groupby("patient_id")["fraction"].transform("mean"),
+        )
+        labels.append({
+            "cell_type": ct, "variable": var, "value": d["value"].min(),
+            "fraction": d["fraction"].max() + 0.12 * (d["fraction"].max() - d["fraction"].min()),
+            "label": (
+                f"within rho {rho_w:.2f} ({fmt_p(p_w)})" if centred
+                else f"across rho {rho:.2f} ({fmt_p(p)})\nwithin rho {rho_w:.2f} ({fmt_p(p_w)})"
+            ),
+        })
+    labels = pd.DataFrame(labels)
+    for d in (df, labels):
+        d["cell_type"] = pd.Categorical(d["cell_type"], categories=cell_types)
+        d["variable"] = pd.Categorical(d["variable"], categories=["Mayo", "albumin"])
+    return (
+        gg.ggplot(df, gg.aes(x="value", y="fraction"))
+        + (gg.geom_hline(yintercept=0, color="lightgrey", linetype="dashed") if centred else None)
+        + (gg.geom_vline(xintercept=0, color="lightgrey", linetype="dashed") if centred else None)
+        + gg.geom_point(
+            gg.aes(color="patient_id", fill="patient_id", shape="condition"), size=4, stroke=0,
+            position=gg.position_jitter(width=0 if centred else 0.08, height=0, random_state=1),
+        )
+        + gg.geom_text(gg.aes(label="label"), data=labels, ha="left", va="top", size=11)
+        + gg.scale_color_manual(values=patient_colors, breaks=list(patient_colors))
+        + gg.scale_fill_manual(values=patient_colors, breaks=list(patient_colors))
+        + gg.scale_shape_manual(values={"Inflamed": "o", "Non-inflamed": "^"})
+        + gg.scale_y_continuous(expand=(0.02, 0, 0.12, 0))
+        + gg.facet_grid("cell_type ~ variable", scales="free")
+        + gg.theme_bw()
+        + my_theme
+        + gg.theme(strip_background=gg.element_blank(), strip_text=gg.element_text(size=16), figure_size=figure_size)
+        + gg.labs(
+            x="relative to the patient mean" if centred else "",
+            y="CLR (immune), relative to the patient mean" if centred else "fraction of immune cells",
+            color="patient", fill="patient", shape="condition",
+        )
+    )
+
+
+os.makedirs(f"{step}/outputs/figures", exist_ok=True)
+for name, level, cts, size, centred in [
+    ("pc_fraction_vs_clinical", "cell_type_2", ["PC_IgA", "PC_IgG"], (12, 9), False),
+    ("pc_subtype_fraction_vs_clinical", "cell_type_3", ["PC_IgA1", "PC_IgA2", "PC_IgG1_IgG2", "PC_IgG3_IgG4"], (12, 16), False),
+    ("pc_clr_centred_vs_clinical", "cell_type_2", ["PC_IgA", "PC_IgG"], (12, 9), True),
+    ("pc_subtype_clr_centred_vs_clinical", "cell_type_3", ["PC_IgA1", "PC_IgA2", "PC_IgG1_IgG2", "PC_IgG3_IgG4"], (12, 16), True),
+]:
+    p = pc_vs_clinical(level, cts, size, centred)
+    p.save(f"{step}/outputs/figures/{name}.pdf", verbose=False)
+    p.show()
+```
+
+## Plasma cell isotypes
+
+Fraction of each plasma cell isotype (`cell_type_3`) out of all plasma cells of the sample; the top plot gives the number of plasma cells. Panels per patient (R: responder, NR: non-responder), markers as in the other barplots (condition; colectomy state). Saved as `8_composition/outputs/figures/plasma_cell_isotypes.pdf`.
+
+```{python}
+pcs = obs[obs["cell_type_3"].str.startswith("PC_")]
+key = ("Plasma cells", "cell_type_3")
+panels[key] = pd.crosstab(pcs["sample"], pcs["cell_type_3"]).reindex(samples.index, fill_value=0)
+fractions[key] = panels[key].div(panels[key].sum(axis=1), axis=0).fillna(0)
+top, p = fraction_parts(key, "label", order_patient, facet=True, ylab="fraction of plasma cells", filllab="isotype")
+mpl_fig = (RatioStack([top, p], height_ratios=[1, 3.5]) & gg.theme(figure_size=(18, 12))).draw()
+os.makedirs(f"{step}/outputs/figures", exist_ok=True)
+mpl_fig.savefig(f"{step}/outputs/figures/plasma_cell_isotypes.pdf")
+display(mpl_fig)
+plt.close(mpl_fig)
+```
+
+### Comparison with the 10X samples (1R1C)
+
+The 10X 3' dataset `../../KKIK_scRNAseq_1R1C` has a non-IBD control (KS2204, Lynch syndrome, non-inflamed sigmoid) and a UC responder (KS2103, 4 sigmoid timepoints), sorted into an immune (CD45+) fraction. Its plasma cell isotype labels are cluster-based and coarser, so both datasets are classified here in the same way: each plasma cell gets the isotype with the most heavy-chain constant counts (IgA1: IGHA1; IgA2: IGHA2; IgG1/IgG2: IGHG1 + IGHG2; IgG3/IgG4: IGHG3 + IGHG4; IgM: IGHM); cells with no heavy-chain counts (2-5%) are left out. 10X counts are SoupX-corrected; they are extracted by `8_composition/extract_1r1c_heavy_chains.R` (run it first, with the conda env `multiome`). Platform, sorting and ambient correction differ, so compare the isotype mix, not absolute numbers; KS2103 shows how a UC patient looks on the 10X platform. Saved as `8_composition/outputs/figures/plasma_cell_isotypes_vs_10x.pdf`.
+
+```{python}
+hc_genes = ["IGHA1", "IGHA2", "IGHG1", "IGHG2", "IGHG3", "IGHG4", "IGHM"]
+# isotype classes: subclasses (IgG subclass calls depend on the platform) or main isotypes only
+subclasses = {"IgA1": ["IGHA1"], "IgA2": ["IGHA2"], "IgG1_IgG2": ["IGHG1", "IGHG2"], "IgG3_IgG4": ["IGHG3", "IGHG4"], "IgM": ["IGHM"]}
+main_isotypes = {"IgA": ["IGHA1", "IGHA2"], "IgG": ["IGHG1", "IGHG2", "IGHG3", "IGHG4"], "IgM": ["IGHM"]}
+
+
+def dominant_isotype(counts, heavy_chains):
+    s = pd.DataFrame({k: counts[v].sum(axis=1) for k, v in heavy_chains.items()})
+    return s.idxmax(axis=1).where(s.max(axis=1) > 0, "none")
+
+
+# Parse: plasma cells of the merged object
+full = sc.read_h5ad("7_merge/outputs/files/sc.h5ad")
+is_pc = full.obs["cell_type_2"].astype(str).str.startswith("PC_").values
+pc_counts = pd.DataFrame(full[is_pc, hc_genes].layers["counts"].toarray(), columns=hc_genes, index=full.obs_names[is_pc])
+parse_pc = full.obs.loc[is_pc, ["sample"]].astype(str).join(samples[["label", "condition", "patient_outcome"]], on="sample")
+parse_pc = parse_pc.join(samples["patient_label"].astype(str).rename("group"), on="sample")  # panel: patient and R / NR
+del full
+
+# 10X: plasma cells of the 1R1C immune object, with the sample metadata of that project
+x10 = pd.read_csv(f"{resdir}/1r1c_plasma_cell_heavy_chains.csv", index_col=0)
+meta10 = pd.read_excel("../../KKIK_scRNAseq_1R1C/data/metadata/metadata_KS2103_KS2204.xlsx").set_index("sample_name")
+x10_pc = x10[["sample_id"]].rename(columns={"sample_id": "sample"})
+x10_pc = x10_pc.join(meta10[["patient_id", "collection_date", "inflammation", "region"]], on="sample")
+x10_pc["label"] = x10["patient_timepoint"].str.replace(r"(KS\d+)T", r"\1_T", regex=True)
+x10_pc["condition"] = x10_pc["inflammation"].map({"inflamed": "Inflamed", "non_inflamed": "Non-inflamed"})
+x10_pc["group"] = x10_pc["patient_id"] + np.where(x10_pc["patient_id"] == "KS2204", "\n10X control", "\n10X R")
+print(x10_pc.groupby(["label", "region", "condition"]).size())
+
+# panels per patient: Parse responders, Parse non-responders, 10X responder, 10X control
+group_order = samples["patient_label"].cat.categories.tolist() + ["KS2103\n10X R", "KS2204\n10X control"]
+label_order = samples.loc[order_patient, "label"].tolist() + sorted(x10_pc["label"].unique())
+
+
+def isotype_comparison(heavy_chains, name):
+    """Barplot of the dominant heavy-chain class per plasma cell, Parse vs 10X; saved as <name>.pdf / .csv."""
+    iso = pd.concat([
+        parse_pc.assign(isotype=dominant_isotype(pc_counts, heavy_chains)),
+        x10_pc.assign(isotype=dominant_isotype(x10, heavy_chains)),
+    ])
+    iso = iso[iso["isotype"] != "none"]
+    iso_frac = (
+        iso.groupby(["group", "label", "condition"])["isotype"].value_counts(normalize=True)
+        .rename("fraction").reset_index()
+    )
+    iso_n = iso.groupby(["group", "label", "condition"]).size().rename("n").reset_index()
+    for df in (iso_frac, iso_n):
+        df["group"] = pd.Categorical(df["group"], categories=group_order)
+        df["label"] = pd.Categorical(df["label"], categories=label_order)
+    iso_frac["isotype"] = pd.Categorical(iso_frac["isotype"], categories=list(heavy_chains))
+    iso_frac.to_csv(f"{resdir}/{name}.csv", index=False)
+
+    facets = gg.facet_grid(". ~ group", scales="free_x", space="free_x")
+    top = (
+        gg.ggplot(iso_n, gg.aes(x="label", y="n"))
+        + gg.geom_col(fill="grey")
+        + gg.scale_y_continuous(breaks=breaks_extended(n=3), expand=(0, 0, 0.05, 0))
+        + facets
+        + gg.theme_bw()
+        + my_theme
+        + gg.theme(strip_background=gg.element_blank(), strip_text=gg.element_text(size=16),
+                   axis_text_x=gg.element_blank(), axis_ticks_major_x=gg.element_blank())
+        + gg.labs(x="", y="plasma cells")
+    )
+    bars = (
+        gg.ggplot(iso_frac, gg.aes(x="label", y="fraction", fill="isotype"))
+        + gg.geom_col()
+        + gg.scale_fill_manual(values=palette_for(len(heavy_chains)))
+        + gg.geom_point(gg.aes(x="label", y=-0.04, color="condition"), data=iso_n, inherit_aes=False, shape="s", size=4)
+        + gg.scale_color_manual(values=condition_colors)
+        + gg.scale_y_continuous(limits=(-0.07, 1), oob=squish, breaks=[0, 0.25, 0.5, 0.75, 1], expand=(0, 0, 0, 0.01))
+        + facets
+        + gg.theme_bw()
+        + my_theme
+        + gg.theme(strip_background=gg.element_blank(), strip_text=gg.element_blank(),
+                   axis_text_x=gg.element_text(size=16, color="black", rotation=90))
+        + gg.labs(x="", y="fraction of plasma cells", fill="dominant\nheavy chain", color="condition")
+    )
+    mpl_fig = (RatioStack([top, bars], height_ratios=[1, 3.5]) & gg.theme(figure_size=(22, 12))).draw()
+    mpl_fig.savefig(f"{step}/outputs/figures/{name}.pdf")
+    display(mpl_fig)
+    plt.close(mpl_fig)
+    return iso_frac
+
+
+iso_frac = isotype_comparison(subclasses, "plasma_cell_isotypes_vs_10x")
+```
+
+Main isotypes only (IgA, IgG, IgM), which do not depend on the platform-specific IgG subclass calls. Each plasma cell is classified by its summed IgA (IGHA1 + IGHA2), IgG (IGHG1-4) or IgM counts. Saved as `8_composition/outputs/figures/plasma_cell_isotypes_vs_10x_IgA_IgG_IgM.pdf`.
+
+```{python}
+iso_frac_main = isotype_comparison(main_isotypes, "plasma_cell_isotypes_vs_10x_IgA_IgG_IgM")
+```
+
+Main isotype shares of plasma cells per sample:
+
+```{python}
+iso_frac_main.pivot_table(index=["group", "label"], columns="isotype", values="fraction", observed=True).round(2)
+```
+
 # Figure
 
 Figure panels for publication, saved as pdf in `8_composition/outputs/figures/` (one file per panel and all panels in `composition_figure.pdf`, one per page):
 
 1. Compartment proportions (`cell_type_1`) per sample.
 2. `cell_type_2` proportions within each compartment.
-3. PCA of the CLR-transformed `cell_type_2` composition within each compartment, with the samples of each patient joined in time order: arrows go from every sample of a collection date to every sample of the patient's next date, and samples taken the same day (KS2102_T3_1/T3_2, KS2110_T1_1/T1_2, KS2015_T3/T3_2: one inflamed and one non-inflamed biopsy) are joined by a dashed line without direction. Point colour gives the patient and shape the condition (circle: inflamed, triangle: non-inflamed).
+3. PCA of the CLR-transformed `cell_type_2` composition within each compartment (scatter plot and loadings: `clr_pca_cell_type_2_<compartment>.pdf`, `clr_pca_loadings_cell_type_2_<compartment>.pdf`), with the samples of each patient joined in time order: arrows go from every sample of a collection date to every sample of the patient's next date, and samples taken the same day (KS2102_T3_1/T3_2, KS2110_T1_1/T1_2, KS2015_T3/T3_2: one inflamed and one non-inflamed biopsy) are joined by a dashed line without direction. Point colour gives the patient and shape the condition (circle: inflamed, triangle: non-inflamed).
 
 In the barplots, the top plot gives the number of cells each fraction is computed over; strips give the patient and response (R: responder, NR: non-responder); the squares below the bars give the condition (red: inflamed, blue: non-inflamed) and the second marker row the colectomy state of the non-responders (open circle: before colectomy, filled square: colectomy specimen, filled triangle: after colectomy). `*` marks samples with more than half of their cells removed in quality control.
 
@@ -602,6 +904,10 @@ for compartment in compartments:
 for compartment in compartments:
     figures[f"clr_pca_cell_type_2_{compartment}"] = trajectory_plot(
         clr_tables[("cell_type_2", compartment)], f"{compartment} (cell_type_2)"
+    )
+    # loadings of the same PCA (same table, so same components and signs as the scatter plot)
+    figures[f"clr_pca_loadings_cell_type_2_{compartment}"] = loadings_plot(
+        run_pca(clr_tables[("cell_type_2", compartment)])[1], title=f"{compartment} (cell_type_2)", figure_size=(14, 8)
     )
 ```
 
