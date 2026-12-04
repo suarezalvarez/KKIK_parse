@@ -26,7 +26,7 @@ quarto render 10_programs/10_plasma_cell_albumin.qmd
 Search for gene expression programs of plasma cells that change with serum albumin and with the endoscopic Mayo sub-score **within patients**, beyond the change in plasma cell numbers (step 8). Pseudobulk per biopsy, following the [decoupler pseudobulk tutorial](https://decoupler.scverse.org/en/latest/notebooks/scell/rna_psbk.html):
 
 - **Groups**: all plasma cells (PC_IgA + PC_IgG + PC_IgM), IgA plasma cells (PC_IgA) and IgG plasma cells (PC_IgG). IgM plasma cells are too few. KS2208 (IgA deficiency, 8-62 IgA plasma cells per sample) is left out of the IgA analysis.
-- **Samples**: pre-colectomy biopsies (colectomy specimens and post-colectomy stump samples excluded; all sigmoid), responders and non-responders. Same-day biopsies are kept as separate samples (they share the albumin of the visit). Pseudobulks with at least 20 cells and 1,000 counts.
+- **Samples**: pre-colectomy biopsies (colectomy specimens and post-colectomy stump samples excluded; all sigmoid), responders and non-responders. When a visit has both an inflamed and a non-inflamed biopsy (KS2102_T3, KS2110_T1), only the inflamed one is kept: albumin is a property of the visit, and its loss into the gut comes from the inflamed, permeable mucosa, so the non-inflamed biopsy of the same day shares the albumin value without reflecting its source. This lowers n but removes that noise. Non-inflamed biopsies that are the only biopsy of their visit are kept. Pseudobulks with at least 20 cells and 1,000 counts.
 - **Genes**: expressed genes (`filter_by_expr`, `filter_by_prop` as in the tutorial); immunoglobulin genes (IGH/IGK/IGL, JCHAIN) removed. In the all-plasma-cell pseudobulk the isotype mix itself changes with albumin (step 8), so genes that differ between isotypes can appear associated through composition; the per-isotype analyses are the cleaner ones.
 - **Test**: PyDESeq2 with `~ patient_id + albumin` and, separately, `~ patient_id + Mayo`: patient as a fixed effect, so the clinical effect is estimated from changes within patients. Wald test on the clinical coefficient (log2 fold change per g/L of albumin or per Mayo point), BH-adjusted.
 - **Pathways**: PROGENy activities (ULM) on the Wald statistics of each test, and per-sample PROGENy activities correlated with albumin and Mayo within patients.
@@ -81,6 +81,12 @@ keep = clin.index[~clin["colectomy_specimen_master"] & ~clin["after_colectomy"]]
 assert (clin.loc[keep, "region"] == "sigmoid_colon").all()
 
 adata = sc.read_h5ad("7_merge/outputs/files/sc.h5ad")
+# visits with an inflamed and a non-inflamed biopsy (same patient, same day): drop the non-inflamed one
+present = clin.loc[keep.intersection(adata.obs["sample"].unique())]
+mixed = present.groupby(["patient_id", "visit_date"])["inflammation"].transform("nunique") > 1
+paired_non_inflamed = present.index[mixed & (present["inflammation"] == "non_inflamed")]
+print("dropped:", paired_non_inflamed.tolist())
+keep = keep.difference(paired_non_inflamed)
 adata = adata[adata.obs["sample"].isin(keep) & adata.obs["cell_type_2"].isin(["PC_IgA", "PC_IgG", "PC_IgM"])].copy()
 adata.X = adata.layers["counts"].copy()
 adata.obs = adata.obs.join(clin[["Mayo", "albumin"]], on="sample")

@@ -1,4 +1,4 @@
-Fri Nov 27 02:09:40 PM CET 2026
+Fri Dec  4 03:00:20 PM CET 2026
 == 10_plasma_cell_albumin
 
 Starting kkik_parse kernel...[IPKernelApp] WARNING | Kernel is running over TCP without encryption. All communication (including code and outputs) is sent in plain text and is susceptible to eavesdropping. Use IPC transport or launch with kernel manager-provisioned CurveZMQ keys to enable transport encryption.
@@ -7,7 +7,17 @@ Done
 Executing '10_plasma_cell_albumin.quarto_ipynb'
   Cell 1/8: ''...Done
   Cell 2/8: ''...Done
-  Cell 3/8: ''...Done
+  Cell 3/8: ''.../home/marsua/minstallation/.venvs/KKIK_parse/lib/python3.13/site-packages/pydeseq2/glm.py:105: RuntimeWarning: overflow encountered in exp
+  mu_ = size_factors * np.exp(X @ beta)
+/home/marsua/minstallation/.venvs/KKIK_parse/lib/python3.13/site-packages/pydeseq2/distributions.py:68: RuntimeWarning: invalid value encountered in multiply
+  + (-logbinom + (counts + alpha_neg1) * np.log(alpha_neg1 + mu) - counts * np.log(mu)).sum()
+/home/marsua/minstallation/.venvs/KKIK_parse/lib/python3.13/site-packages/pydeseq2/distributions.py:68: RuntimeWarning: invalid value encountered in subtract
+  + (-logbinom + (counts + alpha_neg1) * np.log(alpha_neg1 + mu) - counts * np.log(mu)).sum()
+/home/marsua/minstallation/.venvs/KKIK_parse/lib/python3.13/site-packages/pydeseq2/glm.py:109: RuntimeWarning: overflow encountered in exp
+  mu_ = size_factors * np.exp(X @ beta)
+/home/marsua/minstallation/.venvs/KKIK_parse/lib/python3.13/site-packages/pydeseq2/glm.py:110: RuntimeWarning: invalid value encountered in divide
+  return -X.T @ counts + ((1 / disp + counts) * mu_ / (1 / disp + mu_)) @ X + ridge_factor @ beta
+Done
   Cell 4/8: ''...Done
   Cell 5/8: ''...Done
   Cell 6/8: ''...Done
@@ -42,4 +52,4 @@ Executing '10_plasma_cell_albumin.quarto_ipynb'
 Output created: 10_plasma_cell_albumin.html
 
 EXIT: 0
-Fri Nov 27 02:12:29 PM CET 2026
+Fri Dec  4 03:01:02 PM CET 2026

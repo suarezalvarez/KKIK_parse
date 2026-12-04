@@ -1,4 +1,4 @@
-Fri Nov 27 02:18:47 PM CET 2026
+Fri Dec  4 03:01:02 PM CET 2026
 == 10_immune_albumin
 
 Starting kkik_parse kernel...[IPKernelApp] WARNING | Kernel is running over TCP without encryption. All communication (including code and outputs) is sent in plain text and is susceptible to eavesdropping. Use IPC transport or launch with kernel manager-provisioned CurveZMQ keys to enable transport encryption.
@@ -42,4 +42,4 @@ Executing '10_immune_albumin.quarto_ipynb'
 Output created: 10_immune_albumin.html
 
 EXIT: 0
-Fri Nov 27 02:22:06 PM CET 2026
+Fri Dec  4 03:01:36 PM CET 2026

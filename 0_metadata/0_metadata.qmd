@@ -1,0 +1,232 @@
+---
+title: "Sample metadata exploration"
+author: "Martín Suárez Álvarez"
+date: today
+format:
+    html:
+        embed-resources: true
+        code-fold: true
+        theme: minty
+        toc: true
+jupyter: kkik_parse
+---
+
+# Pre
+
+::: {.callout-note}
+The `uv` python interpreter lives in `~/minstallation/.venvs/KKIK_parse/bin/python`
+
+Render from the project root:
+
+```bash
+quarto render 0_metadata/0_metadata.qmd
+```
+:::
+
+The sample table comes from the cross-modality hub (`KKIK_crossmodalities/metadata/KKIK_samples_all_modalities.csv`, read-only): one row per sample and modality. Three data frames are built:
+
+- `meta`: the full table, all modalities.
+- `parse`: the Parse scRNA-seq samples, with days from admission recomputed as `visit_date - baseline_date`.
+- `biop`: the pre-colectomy Parse biopsies (no colectomy specimens, no post-colectomy rectal stump samples), 23 rows. The single-cell steps use 22: KS2104_T3_1 is listed in the hub table but is not in the Parse single-cell data.
+- `visits`: `biop` reduced to one row per patient and visit. Biopsies taken on the same day (inflamed and non-inflamed) share the same blood and endoscopy values, so the associations between clinical variables are computed on visits, not biopsies, to avoid counting the same values twice.
+
+```{python}
+import os
+import numpy as np
+import pandas as pd
+import plotnine as gg
+import matplotlib.colors as mcolors
+import matplotlib.pyplot as plt
+from scipy import stats
+import session_info
+
+plt.rcParams["font.sans-serif"] = "Nimbus sans"
+my_theme = gg.theme(
+    text=gg.element_text(family="Nimbus sans"),
+    panel_grid_major=gg.element_blank(),
+    panel_grid_minor=gg.element_blank(),
+    panel_border=gg.element_rect(color="black", fill="none", size=0.5 * 72.27 / 25.4),
+    panel_background=gg.element_blank(),
+    legend_text=gg.element_text(size=16),
+    legend_title=gg.element_text(size=16),
+    axis_title=gg.element_text(size=16),
+    axis_text=gg.element_text(size=16, color="black"),
+    axis_line=gg.element_blank(),
+    plot_title=gg.element_text(size=16),
+    strip_background=gg.element_blank(),
+    strip_text=gg.element_text(size=16),
+)
+tab10 = [mcolors.to_hex(c) for c in plt.cm.tab10.colors]
+step = "0_metadata"
+resdir, figdir = f"{step}/outputs/files", f"{step}/outputs/figures"
+os.makedirs(resdir, exist_ok=True)
+os.makedirs(figdir, exist_ok=True)
+```
+
+# Data
+
+```{python}
+meta = pd.read_csv("../../KKIK_crossmodalities/metadata/KKIK_samples_all_modalities.csv")
+for c in ["visit_date", "baseline_date", "colectomy_date"]:
+    meta[c] = pd.to_datetime(meta[c])
+meta["days"] = (meta["visit_date"] - meta["baseline_date"]).dt.days
+meta["mayo_segment"] = pd.to_numeric(meta["endo_desc_sigmoid"], errors="coerce")  # Mayo of the sampled segment
+
+parse = meta[meta["modality"] == "scRNAseq_PARSE"].set_index("sample_id")
+biop = parse[~parse["colectomy_specimen_master"] & ~parse["after_colectomy"]].copy()
+visits = biop.sort_values("inflammation").drop_duplicates(["patient_id", "visit_date"])
+
+patients = sorted(biop["patient_id"].unique())
+pat_cols = dict(zip(patients, [c for i, c in enumerate(tab10) if i not in (0, 3)]))  # tab10 without blue and red
+cond_cols = {"inflamed": tab10[3], "non_inflamed": tab10[0]}
+infl_shapes = {"inflamed": "o", "non_inflamed": "^"}
+
+num_vars = ["days", "mayo_segment", "mayo_endoscopic_score", "crp", "calprotectin", "albumin", "hemoglobin",
+            "weight_kg", "age_at_collection", "n_ifx_doses_before_collection", "days_since_first_ifx"]
+cat_vars = ["response_group", "clinical_outcome", "inflammation", "region", "sex", "montreal_classification",
+            "on_iv_betapred_at_collection", "ongoing_treatment_at_collection", "medication_at_admission"]
+print(f"meta: {meta.shape}, parse: {parse.shape}, biop: {biop.shape}, visits: {visits.shape}")
+```
+
+## Samples per modality and patient
+
+```{python}
+pd.crosstab(meta["patient_id"], meta["modality"], margins=True)
+```
+
+## Parse biopsies
+
+```{python}
+biop[["patient_id", "response_group", "days", "inflammation", "region"] + num_vars[1:7]
+     + ["on_iv_betapred_at_collection", "ongoing_treatment_at_collection"]].sort_values(["patient_id", "days"])
+```
+
+## Missing values
+
+Number of non-missing values per variable in the Parse biopsies and visits.
+
+```{python}
+pd.DataFrame({"biopsies": biop[num_vars].notna().sum(), "visits": visits[num_vars].notna().sum()})
+```
+
+# Clinical variables over time
+
+```{python}
+#| fig-width: 14
+#| fig-height: 10
+ids = ["sample_id", "patient_id", "days", "inflammation"]
+long = visits.reset_index().melt(id_vars=ids, value_vars=num_vars[1:8]).dropna()
+pts = biop.reset_index().melt(id_vars=ids, value_vars=num_vars[1:8]).dropna()  # same-day biopsies overlap
+p = (gg.ggplot(long, gg.aes("days", "value", color="patient_id", group="patient_id"))
+     + gg.geom_line() + gg.geom_point(gg.aes(shape="inflammation"), data=pts, size=3)
+     + gg.facet_wrap("~variable", scales="free_y", ncol=3)
+     + gg.scale_color_manual(values=pat_cols) + gg.scale_shape_manual(values=infl_shapes)
+     + gg.labs(x="Days from admission", y="", color="Patient", shape="Inflammation")
+     + gg.theme_bw() + my_theme + gg.theme(figure_size=(14, 10)))
+p.save(f"{figdir}/clinical_over_time.pdf", verbose=False)
+p
+```
+
+# Associations between clinical variables
+
+Spearman correlation across visits (one row per patient and visit). Values from the same patient are not independent, and patients contribute 1 to 3 visits, so p-values are only a guide. BH correction over all pairs.
+
+```{python}
+#| fig-width: 10
+#| fig-height: 9
+v = [c for c in num_vars if visits[c].nunique() > 1]
+rows = []
+for i, a in enumerate(v):
+    for b in v[i + 1:]:
+        d = visits[[a, b]].dropna()
+        if len(d) >= 4:
+            r, p_ = stats.spearmanr(d[a], d[b])
+            rows.append({"var1": a, "var2": b, "rho": r, "p": p_, "n": len(d)})
+cors = pd.DataFrame(rows)
+cors["padj"] = stats.false_discovery_control(cors["p"])
+cors.to_csv(f"{resdir}/clinical_spearman_visits.csv", index=False)
+
+full = pd.concat([cors, cors.rename(columns={"var1": "var2", "var2": "var1"})])
+full["label"] = full["rho"].round(2).astype(str) + np.where(full["padj"] < 0.05, "*", "")
+full["var1"] = pd.Categorical(full["var1"], v)
+full["var2"] = pd.Categorical(full["var2"], v[::-1])
+p = (gg.ggplot(full, gg.aes("var1", "var2", fill="rho"))
+     + gg.geom_tile(color="white") + gg.geom_text(gg.aes(label="label"), size=10)
+     + gg.scale_fill_gradient2(low=tab10[0], mid="white", high=tab10[3], limits=(-1, 1))
+     + gg.labs(x="", y="", fill="Spearman rho", title="* BH padj < 0.05")
+     + gg.theme_bw() + my_theme + gg.theme(figure_size=(10, 9), axis_text_x=gg.element_text(rotation=45, ha="right")))
+p.save(f"{figdir}/clinical_spearman_visits.pdf", verbose=False)
+p
+```
+
+```{python}
+cors.sort_values("p").round(3).head(15)
+```
+
+## Pairs of interest
+
+```{python}
+#| fig-width: 14
+#| fig-height: 10
+pairs = [("mayo_segment", "albumin"), ("mayo_segment", "calprotectin"), ("albumin", "crp")]
+long = pd.concat([biop[["patient_id", "response_group", "inflammation", a, b]].dropna(subset=[a, b])
+                  .rename(columns={a: "x", b: "y"}).assign(pair=f"{b} vs {a}") for a, b in pairs])
+resp_cols = {"responder": tab10[2], "non_responder": tab10[1]}
+for col, cols, lab in [("patient_id", pat_cols, "Patient"), ("response_group", resp_cols, "Response")]:
+    p = (gg.ggplot(long, gg.aes("x", "y", color=col, shape="inflammation"))
+         + gg.geom_point(size=3)
+         + gg.facet_wrap("~pair", scales="free")
+         + gg.scale_color_manual(values=cols) + gg.scale_shape_manual(values=infl_shapes)
+         + gg.labs(x="", y="", color=lab, shape="Inflammation")
+         + gg.theme_bw() + my_theme + gg.theme(figure_size=(14, 5)))
+    p.save(f"{figdir}/clinical_pairs_{col}.pdf", verbose=False)
+    display(p)
+```
+
+# Clinical variables by group
+
+Mann-Whitney test per variable on visits (inflammation on biopsies, since it is a property of the biopsy). Boxes show the tested values; points are biopsies, shaped by inflammation.
+
+```{python}
+#| fig-width: 14
+#| fig-height: 12
+plots, points = [], []
+for grp, df in [("response_group", visits), ("on_iv_betapred_at_collection", visits), ("inflammation", biop)]:
+    for src, out in [(df, plots), (biop, points)]:
+        d = src.assign(group=src[grp].astype(str)).reset_index()
+        out.append(d.melt(id_vars=["patient_id", "group", "inflammation"], value_vars=num_vars[1:7]).dropna().assign(grouping=grp))
+long, points = pd.concat(plots), pd.concat(points)
+tests = []
+for (g, var), d in long.groupby(["grouping", "variable"]):
+    x = [s["value"].values for _, s in d.groupby("group")]
+    if len(x) == 2 and min(map(len, x)) >= 2:
+        tests.append({"grouping": g, "variable": var, "p": stats.mannwhitneyu(*x).pvalue,
+                      **{f"n_{k}": len(s) for k, s in d.groupby("group")}})
+display(pd.DataFrame(tests).round(3))
+
+for g, d in long.groupby("grouping"):
+    p = (gg.ggplot(d, gg.aes("group", "value"))
+         + gg.geom_boxplot(outlier_shape="")
+         + gg.geom_jitter(gg.aes(color="patient_id", shape="inflammation"), data=points[points["grouping"] == g],
+                          width=0.15, height=0, size=3)
+         + gg.facet_wrap("~variable", scales="free_y", ncol=6)
+         + gg.scale_color_manual(values=pat_cols) + gg.scale_shape_manual(values=infl_shapes)
+         + gg.labs(x="", y="", color="Patient", shape="Inflammation", title=g)
+         + gg.theme_bw() + my_theme
+         + gg.theme(figure_size=(18, 4.5), axis_text_x=gg.element_text(rotation=45, ha="right")))
+    display(p)
+```
+
+# Categorical variables
+
+```{python}
+for a, b in [("response_group", "on_iv_betapred_at_collection"), ("response_group", "inflammation"),
+             ("response_group", "medication_at_admission")]:
+    display(pd.crosstab(biop[a], biop[b].astype(str)))
+```
+
+# Session info
+
+```{python}
+session_info.show()
+```

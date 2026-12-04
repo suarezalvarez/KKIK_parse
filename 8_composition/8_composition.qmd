@@ -529,6 +529,8 @@ Spearman correlation of the CLR-transformed proportions (within compartment) wit
 Numbers are rho; `*` marks unadjusted p < 0.05 (many tests, small n: exploratory).
 
 ```{python}
+from itertools import product
+from scipy import stats
 from scipy.stats import spearmanr
 
 clin = pd.read_csv("../../KKIK_crossmodalities/metadata/KKIK_samples_all_modalities.csv")
@@ -539,12 +541,15 @@ clin["Mayo"] = pd.to_numeric(clin["endo_desc_sigmoid"], errors="coerce")
 biopsies = clin.index[~clin["colectomy_specimen_master"] & ~clin["after_colectomy"]].intersection(samples.index)
 assert (clin.loc[biopsies, "region"] == "sigmoid_colon").all()
 
+# second version without the non-inflamed biopsies: their clinical values (Mayo of the segment,
+# albumin of the visit) are shared with a same-day inflamed biopsy or describe a different tissue state
+inflamed = biopsies[samples.loc[biopsies, "condition"] == "Inflamed"]
 rows = []
-for level in ["cell_type_2", "cell_type_3"]:
+for (subset, bx), level in product({"all": biopsies, "inflamed": inflamed}.items(), ["cell_type_2", "cell_type_3"]):
     for compartment in compartments:
-        table = clr_tables[(level, compartment)].loc[biopsies]
+        table = clr_tables[(level, compartment)].loc[bx]
         for var in ["Mayo", "albumin"]:
-            x = clin.loc[biopsies, var].dropna()
+            x = clin.loc[bx, var].dropna()
             y = table.loc[x.index]
             pid = samples.loc[x.index, "patient_id"]
             multi = pid.map(pid.value_counts()) > 1
@@ -559,12 +564,18 @@ for level in ["cell_type_2", "cell_type_3"]:
                 for ct in table.columns:
                     rho, p = spearmanr(xx, yy[ct])
                     rows.append(
-                        {"level": level, "compartment": compartment, "cell_type": ct, "variable": var,
+                        {"biopsies": subset, "level": level, "compartment": compartment, "cell_type": ct, "variable": var,
                          "analysis": analysis, "n": len(xx), "rho": rho, "p": p}
                     )
 clin_cor = pd.DataFrame(rows)
-clin_cor.to_csv(f"{resdir}/clr_vs_mayo_albumin.csv", index=False)
-clin_cor.groupby(["variable", "analysis"])["n"].first()
+# BH within each biopsy set x level x variable x analysis
+clin_cor["padj"] = np.nan
+ok = clin_cor["p"].notna()
+clin_cor.loc[ok, "padj"] = clin_cor[ok].groupby(["biopsies", "level", "variable", "analysis"])["p"].transform(
+    lambda p: stats.false_discovery_control(p))
+clin_cor[clin_cor["biopsies"] == "all"].drop(columns="biopsies").to_csv(f"{resdir}/clr_vs_mayo_albumin.csv", index=False)
+clin_cor[clin_cor["biopsies"] == "inflamed"].drop(columns="biopsies").to_csv(f"{resdir}/clr_vs_mayo_albumin_inflamed.csv", index=False)
+clin_cor.groupby(["biopsies", "variable", "analysis"])["n"].first().unstack("biopsies")
 ```
 
 ```{python}
@@ -572,8 +583,8 @@ clin_cor.groupby(["variable", "analysis"])["n"].first()
 columns = [f"{v}\n{a}" for v in ["Mayo", "albumin"] for a in ["across samples", "within patients"]]
 
 
-def plot_clin_cor(level, height):
-    df = clin_cor[clin_cor["level"] == level].copy()
+def plot_clin_cor(level, height, subset="all"):
+    df = clin_cor[(clin_cor["level"] == level) & (clin_cor["biopsies"] == subset)].copy()
     df["column"] = pd.Categorical(df["variable"] + "\n" + df["analysis"], categories=columns)
     df["label"] = df["rho"].round(2).astype(str).replace("nan", "") + np.where(df["p"] < 0.05, "*", "")
     df["cell_type"] = pd.Categorical(df["cell_type"], categories=sorted(df["cell_type"].unique(), reverse=True))
@@ -586,10 +597,11 @@ def plot_clin_cor(level, height):
         + gg.theme_bw()
         + my_theme
         + gg.theme(strip_background=gg.element_blank(), strip_text=gg.element_text(size=16), figure_size=(12, height))
-        + gg.labs(x="", y="", fill="Spearman rho", title=f"{level}, CLR within compartment")
+        + gg.labs(x="", y="", fill="Spearman rho",
+                  title=f"{level}, CLR within compartment" + (", inflamed biopsies only" if subset == "inflamed" else ""))
     )
     os.makedirs(f"{step}/outputs/figures", exist_ok=True)
-    p.save(f"{step}/outputs/figures/clr_vs_mayo_albumin_{level}.pdf", verbose=False)
+    p.save(f"{step}/outputs/figures/clr_vs_mayo_albumin_{level}{'' if subset == 'all' else '_' + subset}.pdf", verbose=False)
     p.show()
 
 
@@ -598,6 +610,29 @@ for level, height in [("cell_type_2", 9), ("cell_type_3", 16)]:
     print(f"\n### {level}\n")
     plot_clin_cor(level, height)
 print("\n:::\n")
+```
+
+### Inflamed biopsies only
+
+The same tests without the non-inflamed biopsies. Two visits have an inflamed and a non-inflamed biopsy taken the same day (KS2102_T3_1/T3_2, KS2110_T1_1/T1_2): both biopsies share the visit's albumin and the segment's Mayo sub-score, but their composition differs because of where they were taken, not because of the clinical value. Non-inflamed biopsies also cluster in some patients and at low Mayo, so inflamed vs non-inflamed tissue can drive an association with the clinical variables. Keeping only the inflamed biopsies gives one biopsy per visit, whose tissue matches what the Mayo sub-score describes. Saved as `clr_vs_mayo_albumin_inflamed.csv` and `clr_vs_mayo_albumin_{level}_inflamed.pdf`. `*` marks unadjusted p < 0.05, as above.
+
+```{python}
+#| output: asis
+print("::: {.panel-tabset}\n")
+for level, height in [("cell_type_2", 9), ("cell_type_3", 16)]:
+    print(f"\n### {level}\n")
+    plot_clin_cor(level, height, "inflamed")
+print("\n:::\n")
+```
+
+Tests with unadjusted p < 0.05 in either version (`cell_type_2`), side by side. BH-adjusted p within each biopsy set x level x variable x analysis.
+
+```{python}
+wide = clin_cor[clin_cor["level"] == "cell_type_2"].pivot_table(
+    index=["variable", "analysis", "compartment", "cell_type"], columns="biopsies", values=["rho", "p", "padj", "n"])
+wide.columns = [f"{v}_{b}" for v, b in wide.columns]
+wide = wide[(wide["p_all"] < 0.05) | (wide["p_inflamed"] < 0.05)]
+wide[[f"{v}_{b}" for b in ["all", "inflamed"] for v in ["n", "rho", "p", "padj"]]].round(3).sort_index()
 ```
 
 ### Plasma cells vs Mayo and albumin

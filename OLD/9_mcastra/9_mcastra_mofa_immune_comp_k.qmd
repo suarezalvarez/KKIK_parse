@@ -1,0 +1,293 @@
+---
+title: "Immune mc-ASTRA model with composition view: number of factors"
+author: "Martín Suárez Álvarez"
+date: today
+format:
+    html:
+        embed-resources: true
+        code-fold: true
+        theme: minty
+        toc: true
+jupyter: kkik_parse
+---
+
+# Pre
+
+::: {.callout-note}
+The `uv` python interpreter lives in `~/minstallation/.venvs/KKIK_parse/bin/python`
+
+Render from the project root after `7_merge`:
+
+```bash
+quarto render 9_mcastra/9_mcastra_mofa_immune_comp_k.qmd
+```
+:::
+
+Choice of the number of factors K for the immune model with a composition view (`9_mcastra_mofa_immune_comp.qmd`, fitted there with K = 5). The data and views are built exactly as in that report; the model is then fitted for K = 3 to 10, with 3 random seeds each, and the variance explained (R²) is compared across K: in total per view, and per factor.
+
+What to look for: total R² per view rises with K and then flattens; K beyond the bend adds factors that each explain little (and that are often not reproduced across seeds). The spike-and-slab prior can also switch factors off, so factors with R² close to 0 at large K are a sign that K is larger than the data supports.
+
+Changes from the tutorial: `sample` is the biosample and `cell_type_2` the cell type; pseudobulks are summed from the raw counts, which are in the `counts` layer here (`.X` is normalised); samples need at least 2 views (as in the compartment model; tutorial: 5 views); the ligand-receptor section (LIANA+) is left out.
+
+Following the cross-modality design notes (`../../KKIK_crossmodalities/HARMONIZATION.md`, section 9):
+
+- Clinical variables come from `../../KKIK_crossmodalities/metadata/KKIK_samples_all_modalities.csv` (sample metadata source of truth).
+- Resection specimens (`colectomy_specimen_master`: KS2015_T3, KS2015_T3_2) and post-colectomy rectal stump samples (`after_colectomy`: KS2015_T4, KS2107_T3, KS2201_T3) are excluded.
+- The model is fitted without clinical variables; factors are then tested against condition, the endoscopic Mayo sub-score of the biopsied segment, serum albumin and days from admission, with **patient as a random effect** (linear mixed model), so that associations rest on variation within patients.
+- Immunoglobulin genes (IGH/IGK/IGL, JCHAIN) are removed from all views except the plasma cells (PC_*), where they are mostly ambient plasma cell transcripts. This includes B cells, which express their own immunoglobulin, but at levels far below the ambient plasma cell signal.
+
+```{python}
+import warnings
+warnings.filterwarnings("ignore", category=FutureWarning)
+warnings.filterwarnings("ignore", category=UserWarning)
+warnings.filterwarnings("ignore", category=RuntimeWarning)
+warnings.filterwarnings("ignore", category=SyntaxWarning)
+
+import mc_astra as mca
+import scanpy as sc
+import numpy as np
+import decoupler as dc
+import math
+import mofaflex as mf
+import mudata as md
+import pandas as pd
+import matplotlib.pyplot as plt
+import re
+import os
+import session_info
+
+plt.rcParams["font.sans-serif"] = "Nimbus sans"
+plt.rcParams["font.family"] = "sans-serif"
+```
+
+# Data
+
+Clinical variables per sample. All kept biopsies are from the sigmoid colon, so the per-biopsy Mayo score is the sigmoid (`endo_desc_sigmoid`) sub-score. Albumin is measured per visit (same-day biopsies share it). Days from admission are recomputed from the dates (the `days_from_baseline` column has errors, see FINDINGS.md).
+
+```{python}
+clin = pd.read_csv("../../KKIK_crossmodalities/metadata/KKIK_samples_all_modalities.csv")
+clin = clin[clin["modality"] == "scRNAseq_PARSE"].copy()
+clin["sample"] = clin["sample_id"].replace({"KS2015_T3_1": "KS2015_T3"})  # Parse sample name
+clin["mayo_segment"] = pd.to_numeric(clin["endo_desc_sigmoid"], errors="coerce")
+clin["days_from_admission"] = (pd.to_datetime(clin["visit_date"]) - pd.to_datetime(clin["baseline_date"])).dt.days
+clin = clin.set_index("sample")
+keep = clin.index[~clin["colectomy_specimen_master"] & ~clin["after_colectomy"]]
+assert (clin.loc[keep, "region"] == "sigmoid_colon").all()
+```
+
+Annotated immune cells (`7_merge`) of the kept samples.
+
+```{python}
+adata = sc.read_h5ad("7_merge/outputs/files/sc.h5ad")
+adata = adata[adata.obs["sample"].isin(keep) & (adata.obs["cell_type_1"] == "Immune")].copy()
+adata.obs = adata.obs.join(clin[["mayo_segment", "albumin", "days_from_admission"]], on="sample")
+print(adata.obs["sample"].nunique(), "samples,", adata.obs["patient_id"].nunique(), "patients")
+display(clin.loc[sorted(adata.obs["sample"].unique()), ["patient_id", "inflammation", "mayo_segment", "mayo_endoscopic_score", "albumin", "days_from_admission"]])
+sc.pl.embedding(adata, basis="umap_harmony", color=["condition", "cell_type_2", "patient_outcome", "patient_id"], frameon=False, ncols=2)
+```
+
+# Build multicellular views from pseudobulked samples
+
+```{python}
+metadata = mca.up.extract_metadata_from_obs(obs=adata.obs, groupby="sample", sort=False)
+pdata = dc.pp.pseudobulk(adata, sample_col="sample", groups_col="cell_type_2", layer="counts")
+```
+
+## Background genes of each cell type
+
+Marker genes of the other immune cell types detected in a view (contamination), removed from the views before fitting.
+
+```{python}
+contaminants_dict = mca.up.get_contaminant_genes(pdata,
+                      view_group="cell_type_2",
+                      min_count=10,
+                      min_total_count=20,
+                      large_n=10,
+                      min_prop=0.4,
+                      lfc_threshold=3,
+                      p_threshold=0.001)
+{ct: len(genes) for ct, genes in contaminants_dict.items()}
+```
+
+```{python}
+pdata.obs = pdata.obs.set_index("sample", drop=False)
+pdata.obs.index.name = None
+
+anndata_dict = mca.up.split_anndata_by_celltype(pdata=pdata, grouping="cell_type_2")
+
+for _cell_type, adata_raw in anndata_dict.items():
+    adata_raw.var["total_counts"] = np.asarray(adata_raw.X.sum(axis=0)).ravel()
+```
+
+## Filtering thresholds
+
+Number of cells and counts of each pseudobulk profile (Myeloid):
+
+```{python}
+dc.pl.filter_samples(anndata_dict["Myeloid"], groupby=["condition"], min_cells=20, min_counts=1000, figsize=(4, 4))
+plt.gcf().suptitle("Myeloid", fontsize=14, fontweight="bold")
+plt.show()
+```
+
+```{python}
+mca.up.filt.filter_anndata_by_ncells(anndata_dict, min_cells=20)
+```
+
+Samples per view (at least 40% of the samples):
+
+```{python}
+n_samples = len(metadata.index)
+min_samples = math.trunc(n_samples * 0.4)
+mca.pl.plot_view_samples(anndata_dict, min_samples=min_samples)
+```
+
+```{python}
+mca.up.filt.filter_views_by_samples(anndata_dict, min_rows=min_samples)
+```
+
+## Gene filtering
+
+```{python}
+dc.pl.filter_by_expr(anndata_dict["Myeloid"], min_count=20, min_total_count=20, large_n=0, min_prop=0.4)
+plt.gcf().suptitle("Myeloid", fontsize=14, fontweight="bold")
+plt.show()
+```
+
+```{python}
+mca.up.filt.filter_genes_byexpr(anndata_dict, min_count=20, min_prop=0.4)
+mca.up.filt.filter_views_by_genes(anndata_dict, min_genes_per_view=100)
+mca.up.filt.filter_samples_by_coverage(anndata_dict, threshold=0, min_prop=0.90)
+mca.up.filt.filter_views_by_samples(anndata_dict, min_rows=min_samples)
+mca.up.utils.save_raw_counts(anndata_dict, layer_name="raw_counts")
+mca.up.norm_log(anndata_dict, target_sum=1e6, exclude_highly_expressed=False, max_value=None, center=True)
+mca.up.filter_hvgs(anndata_dict, groupby=None, ngroups_cut=None)
+mca.up.filter_smpls_by_nview(anndata_dict, min_views=2)  # 3 views only (tutorial: 5)
+```
+
+Remove the background genes, plus the immunoglobulin genes from the views other than plasma cells:
+
+```{python}
+ig_genes = [g for g in pdata.var_names if re.match(r"^(IG[HKL][VJ]|IG[KL]C|IGH[AGME]\d?$|IGHD$|JCHAIN$)", g)]
+for view in [v for v in contaminants_dict if not v.startswith("PC_")]:
+    contaminants_dict[view] = list(set(contaminants_dict[view]) | set(ig_genes))
+contaminants_dict = {ct: values for ct, values in contaminants_dict.items() if ct in anndata_dict.keys()}
+mca.up.filter_genes_by_celltype(anndata_dict, contaminants_dict)
+anndata_dict
+```
+
+# Composition view
+
+CLR-transformed proportions of the immune cell types (`cell_type_2`) within the immune compartment of each sample, computed by `mca.up.get_cell_props` (zeros replaced multiplicatively before the CLR). Cell types with at least 5 cells in at least half of the samples are kept, so that the zero replacement does not drive the values. Each feature is then centred and scaled like the expression views.
+
+```{python}
+n_ct = adata.obs.groupby(["sample", "cell_type_2"], observed=True).size().unstack(fill_value=0)
+comp_types = n_ct.columns[(n_ct >= 5).mean() >= 0.5].tolist()
+print("kept:", comp_types)
+print("dropped:", n_ct.columns.difference(comp_types).tolist())
+sub = adata[adata.obs["cell_type_2"].isin(comp_types)].copy()
+sub.obs["sample"] = sub.obs["sample"].astype(str)
+sub.obs["cell_type_2"] = sub.obs["cell_type_2"].astype(str)
+comp = mca.up.get_cell_props(sub, "sample", "cell_type_2", metadata)
+comp.X = np.array(comp.X, dtype=float)  # writable copy (read-only from get_cell_props)
+sc.pp.scale(comp)
+anndata_dict["composition"] = comp
+comp
+```
+
+# Fit for K = 3 to 10
+
+Same settings as the K = 5 model (spike-and-slab weights, PCA initialisation, Normal likelihood), 3 seeds per K. `get_r2("term")` gives the R² per factor and view.
+
+```{python}
+mca.up.utils.append_view_to_var(anndata_dict)
+mdata = md.MuData(anndata_dict)
+
+ks, seeds = range(3, 11), [42, 1, 2]
+r2_all, models = [], {}
+for k in ks:
+    for seed in seeds:
+        m = mf.terms.MofaFlex(n_factors=k, weight_prior="SpikeSlab", init_factors="pca")
+        m.fit(mdata, seed=seed, save_path=False, lr=0.01, early_stopper_patience=1000, likelihoods="Normal")
+        r2_all.append(m.get_r2("term", ordered=False).assign(K=k, seed=seed))
+        models[k, seed] = m
+r2_all = pd.concat(r2_all)
+r2_all["R2"] *= 100
+os.makedirs("9_mcastra/outputs/files", exist_ok=True)
+r2_all.to_csv("9_mcastra/outputs/files/immune_comp_r2_by_k.csv", index=False)
+r2_all.head()
+```
+
+# Variance explained across K
+
+Total R² per view (sum over factors), mean and range over the seeds:
+
+```{python}
+tot = r2_all.groupby(["K", "seed", "view"])["R2"].sum().reset_index()
+summ = tot.groupby(["K", "view"])["R2"].agg(["mean", "min", "max"]).reset_index()
+views = summ["view"].unique()
+fig, ax = plt.subplots(figsize=(8, 5))
+for i, v in enumerate(views):
+    d = summ[summ["view"] == v]
+    c = plt.cm.tab10(i % 10)
+    ax.plot(d["K"], d["mean"], marker="o", color=c, label=v)
+    ax.fill_between(d["K"], d["min"], d["max"], color=c, alpha=0.2)
+ax.set(xlabel="Number of factors (K)", ylabel="Total R² (%)")
+ax.legend(frameon=False, bbox_to_anchor=(1, 1), loc="upper left")
+fig.savefig("9_mcastra/outputs/figures/immune_comp_r2_by_k.pdf", bbox_inches="tight")
+plt.show()
+summ.pivot(index="K", columns="view", values="mean").round(1)
+```
+
+Gain in total R² per view from each extra factor (mean over seeds):
+
+```{python}
+summ.pivot(index="K", columns="view", values="mean").diff().round(1)
+```
+
+R² of each factor (summed over views; factors ordered by R² within each fit). The last factors of a large K explain little:
+
+```{python}
+per_factor = r2_all.groupby(["K", "seed", "component"])["R2"].sum().reset_index()
+per_factor["rank"] = per_factor.groupby(["K", "seed"])["R2"].rank(ascending=False, method="first").astype(int)
+pf = per_factor.groupby(["K", "rank"])["R2"].mean().unstack()
+fig, ax = plt.subplots(figsize=(8, 5))
+im = ax.imshow(pf.values, cmap="magma_r", aspect="auto")
+ax.set(xticks=range(pf.shape[1]), xticklabels=pf.columns, yticks=range(pf.shape[0]), yticklabels=pf.index,
+       xlabel="Factor (ranked by R²)", ylabel="K")
+for (i, j), val in np.ndenumerate(pf.values):
+    if not np.isnan(val):
+        ax.text(j, i, f"{val:.1f}", ha="center", va="center", fontsize=8, color="white" if val > pf.values[~np.isnan(pf.values)].max() / 2 else "black")
+fig.colorbar(im, ax=ax, label="R² summed over views (%)")
+fig.savefig("9_mcastra/outputs/figures/immune_comp_r2_per_factor_by_k.pdf", bbox_inches="tight")
+plt.show()
+```
+
+Factors explaining less than 1% summed over views, per fit:
+
+```{python}
+per_factor.assign(small=per_factor["R2"] < 1).groupby(["K", "seed"])["small"].sum().unstack().rename(columns=lambda s: f"seed {s}")
+```
+
+## Reproducibility across seeds
+
+For each K, factor scores of seed 42 matched to the most correlated factor of each other seed (absolute Pearson correlation of sample scores). Values close to 1 mean the factor is found again with another seed.
+
+```{python}
+rep = []
+for k in ks:
+    ref = models[k, 42].get_factors()
+    ref = ref[list(ref)[0]] if isinstance(ref, dict) else ref
+    for seed in seeds[1:]:
+        other = models[k, seed].get_factors()
+        other = other[list(other)[0]] if isinstance(other, dict) else other
+        c = np.abs(np.corrcoef(ref.T.values, other.T.values)[:k, k:])
+        rep += [dict(K=k, seed=seed, factor=f, best_abs_r=c[i].max()) for i, f in enumerate(ref.columns)]
+rep = pd.DataFrame(rep)
+rep.groupby(["K", "factor"])["best_abs_r"].min().unstack().round(2)
+```
+
+# Session info
+
+```{python}
+session_info.show(std_lib=True, dependencies=True)
+```

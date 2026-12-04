@@ -53,6 +53,7 @@ import mudata as md
 import pandas as pd
 import matplotlib.pyplot as plt
 import re
+import os
 import session_info
 
 plt.rcParams["font.sans-serif"] = "Nimbus sans"
@@ -120,12 +121,13 @@ for _cell_type, adata_raw in anndata_dict.items():
 
 ## Filtering thresholds
 
-Number of cells and counts of each pseudobulk profile (Myeloid):
+Number of cells and counts of each pseudobulk profile, per cell type (thresholds: 20 cells, 1,000 counts):
 
 ```{python}
-dc.pl.filter_samples(anndata_dict["Myeloid"], groupby=["condition"], min_cells=20, min_counts=1000, figsize=(4, 4))
-plt.gcf().suptitle("Myeloid", fontsize=14, fontweight="bold")
-plt.show()
+for view, ad_v in anndata_dict.items():
+    dc.pl.filter_samples(ad_v, groupby=["condition"], min_cells=20, min_counts=1000, figsize=(4, 4))
+    plt.gcf().suptitle(view, fontsize=14, fontweight="bold")
+    plt.show()
 ```
 
 ```{python}
@@ -146,10 +148,13 @@ mca.up.filt.filter_views_by_samples(anndata_dict, min_rows=min_samples)
 
 ## Gene filtering
 
+Genes kept per cell type (expressed with at least 20 counts in at least 40% of the samples of the view):
+
 ```{python}
-dc.pl.filter_by_expr(anndata_dict["Myeloid"], min_count=20, min_total_count=20, large_n=0, min_prop=0.4)
-plt.gcf().suptitle("Myeloid", fontsize=14, fontweight="bold")
-plt.show()
+for view, ad_v in anndata_dict.items():
+    dc.pl.filter_by_expr(ad_v, min_count=20, min_total_count=20, large_n=0, min_prop=0.4)
+    plt.gcf().suptitle(view, fontsize=14, fontweight="bold")
+    plt.show()
 ```
 
 ```{python}
@@ -212,12 +217,14 @@ for view, ad_v in list(anndata_dict.items()):
 
 # Fit the multicellular factor model
 
+K = 8 factors, chosen from the K scan of the uncentred immune model (`9_mcastra_mofa_immune_comp_k.qmd`): K = 8 is the first K at which the composition view gets its own factor (composition R² from about 29% to 46%); total R² rises almost linearly with K, so factors near the end can be fitted noise and are only interpreted with a clinical association.
+
 ```{python}
 mca.up.utils.append_view_to_var(anndata_dict)
 
 mdata = md.MuData(anndata_dict)
 
-model = mf.terms.MofaFlex(n_factors=5, weight_prior="SpikeSlab", init_factors="pca")
+model = mf.terms.MofaFlex(n_factors=8, weight_prior="SpikeSlab", init_factors="pca")
 model.fit(mdata, seed=42, save_path=False, lr=0.01, early_stopper_patience=1000, likelihoods="Normal")
 ```
 
@@ -231,7 +238,7 @@ amodel = mca.down.model_to_anndata(
 
 # Sources of variability
 
-Association of the factor scores with the sample covariates: linear mixed model with patient as random effect (the scores are already within-patient; the patient ANOVA checks that no patient effect is left) (`statistic` = t value of the fixed effect), BH-adjusted over the 5 factors. Patient itself is tested with an ANOVA, to show which factors are patient traits. Patient outcome is a patient-level variable, so with patient as random effect it is tested on 8 patients.
+Association of the factor scores with the sample covariates: linear mixed model with patient as random effect (the scores are already within-patient; the patient ANOVA checks that no patient effect is left) (`statistic` = t value of the fixed effect), BH-adjusted over the 8 factors. Patient itself is tested with an ANOVA, to show which factors are patient traits. Patient outcome is a patient-level variable, so with patient as random effect it is tested on 8 patients.
 
 ```{python}
 covars = {
@@ -251,7 +258,7 @@ pd.concat(stats, names=["variable"]).droplevel(1).round(3)
 
 ```{python}
 all_assocs = pd.DataFrame({v: s.set_index("feature")["adj_p_value"] for v, s in stats.items()})
-mca.pl.plot_pval_tiles(all_assocs, title="MOFA 5 factors - adjusted p-values (patient random effect)", star_threshold=0.05)
+mca.pl.plot_pval_tiles(all_assocs, title="MOFA 8 factors - adjusted p-values (patient random effect)", star_threshold=0.05)
 plt.show()
 ```
 
@@ -286,44 +293,179 @@ overview["patient p (ANOVA)"] = stats["patient_id"].set_index("feature")["p_valu
 overview
 ```
 
-Variance of each view associated with Mayo and albumin (factors with p < 0.05):
+Variance of each view carried by the factors associated with Mayo or albumin: for each variable, the R² of the factors with BH-adjusted p < 0.05 summed per view (fraction of the view's variance, 0-1). A view with 0 has no associated factor.
 
 ```{python}
 pd.DataFrame({v: pd.concat(mca.down.calc_total_variance(amodel, stats[v], pval_thrs=0.05)) for v in ["mayo_segment", "albumin"]})
 ```
 
-# Characterise the factor associated with Mayo or albumin
+# Characterise Factor7 and Factor6
 
-The expression-specific factor with the strongest within-patient association with Mayo or albumin (if no factor is expression-specific, the factor with the strongest association overall):
+Two factors are characterised:
 
-```{python}
-clin_stats = pd.concat([stats[v].assign(variable=v) for v in ["mayo_segment", "albumin"]]).sort_values("p_value")
-specific = overview.index[overview["type"] == "expression-specific"]
-candidates = clin_stats[clin_stats["feature"].isin(specific)] if len(specific) else clin_stats
-sel_factor = candidates["feature"].iloc[0]
-print(sel_factor, "-", overview.loc[sel_factor, "type"])
-candidates.head(4)
-```
+- **Factor7**: strongest within-patient association with Mayo (t 2.8, padj 0.04), also with albumin (unadjusted p 0.017); it carries composition as well as expression.
+- **Factor6**: expression-specific (no composition variance), associated with condition (inflamed vs non-inflamed biopsy, padj 0.003) but not with Mayo or albumin.
 
-Factor scores against Mayo and albumin, coloured by patient:
+Each subsection shows Factor7 first, then Factor6. A positive gene or cell type weight means higher values where the factor score is higher; the direction of each factor is given below (mixed-model t for Mayo, and the difference of the mean score between inflamed and non-inflamed biopsies, with the adjusted p of the condition test).
 
 ```{python}
-for v in ["mayo_segment", "albumin"]:
-    sc.pl.scatter(amodel, x=v, y=sel_factor, color="patient_id", size=100)
+factors = ["Factor7", "Factor6"]
+clin_stats = pd.concat([stats[v].assign(variable=v) for v in ["mayo_segment", "albumin", "days_from_admission", "condition"]])
+display(clin_stats[clin_stats["feature"].isin(factors)].sort_values(["feature", "p_value"]).round(3))
+display(overview.loc[factors])
+
+scores = amodel.obs[["patient_id", "condition", "mayo_segment", "albumin", "days_from_admission"]].copy()
+for f in factors:
+    scores[f] = np.asarray(amodel[:, f].X).ravel()
+direction = {}
+for f in factors:
+    m = scores.groupby("condition", observed=True)[f].mean()
+    t = {v: stats[v].set_index("feature").loc[f] for v in ["mayo_segment", "condition"]}
+    direction[f] = (f"Mayo t {t['mayo_segment']['statistic']:.2f} (padj {t['mayo_segment']['adj_p_value']:.3f}); "
+                    f"inflamed - non-inflamed mean {m['Inflamed'] - m['Non-inflamed']:.2f} (padj {t['condition']['adj_p_value']:.3f})")
+    print(f"{f}: {direction[f]}")
 ```
 
-Gene loadings per view, and PROGENy pathway activities inferred from them:
+## Factor scores against the clinical variables
+
+Factor scores (within patient) against Mayo, albumin, days from admission and condition, coloured by patient; lines join the biopsies of each patient in time order (condition panel: same-day biopsies of a patient joined).
+
+```{python}
+patients = sorted(scores["patient_id"].astype(str).unique())
+colors = dict(zip(patients, [c for i, c in enumerate(plt.cm.tab10.colors) if i not in (0, 3)]))
+markers = {"Inflamed": "o", "Non-inflamed": "s"}
+scores["condition_x"] = scores["condition"].map({"Non-inflamed": 0, "Inflamed": 1}).astype(float)
+for sel_factor in factors:
+    fig, axes = plt.subplots(1, 4, figsize=(20, 4.5), sharey=True)
+    for ax, v in zip(axes, ["mayo_segment", "albumin", "days_from_admission", "condition_x"]):
+        for p, d in scores.sort_values("days_from_admission").groupby("patient_id", observed=True):
+            d = d.dropna(subset=[v])
+            if v == "condition_x":
+                for _, dd in d.groupby("days_from_admission"):
+                    ax.plot(dd[v], dd[sel_factor], color=colors[str(p)], alpha=0.5, lw=1)
+            else:
+                ax.plot(d[v], d[sel_factor], color=colors[str(p)], alpha=0.5, lw=1)
+            for c, mk in markers.items():
+                dc_ = d[d["condition"] == c]
+                ax.scatter(dc_[v], dc_[sel_factor], color=colors[str(p)], marker=mk, s=60, edgecolor="black", lw=0.5)
+        ax.set(xlabel=v, ylabel=sel_factor if ax is axes[0] else None)
+    axes[3].set(xticks=[0, 1], xticklabels=["Non-inflamed", "Inflamed"], xlim=(-0.5, 1.5), xlabel="condition")
+    handles = [plt.Line2D([], [], ls="", marker="o", color=c, label=p) for p, c in colors.items()]
+    handles += [plt.Line2D([], [], ls="", marker=mk, mfc="white", mec="black", label=c) for c, mk in markers.items()]
+    axes[-1].legend(handles=handles, frameon=False, bbox_to_anchor=(1, 1), loc="upper left")
+    fig.suptitle(f"{sel_factor}: {direction[sel_factor]}")
+    plt.tight_layout()
+    plt.show()
+```
+
+## Variance explained and composition loadings
+
+R² of each factor per view, and its weights on the CLR proportions (composition view): a positive weight means the cell type's share goes up with the factor score. Factor6 explains no composition variance, so its weights are close to 0.
 
 ```{python}
 gene_loadings = pd.DataFrame(amodel.varm["gene_loadings"], columns=amodel.uns["gene_loadings_columns"])
 gene_loadings.index = amodel.var.index.to_list()
 gene_loadings = mca.down.split_by_view(gene_loadings)
 comp_loadings = gene_loadings.pop("composition")  # cell type weights, not genes
-comp_loadings.loc[[sel_factor]].T.round(2)
+
+for sel_factor in factors:
+    fig, axes = plt.subplots(1, 2, figsize=(12, 4))
+    overview.loc[sel_factor, ["composition"] + expr_views].astype(float).plot.bar(ax=axes[0], color="grey")
+    axes[0].set(ylabel="R² (%)", title=f"{sel_factor}: variance explained per view")
+    w = comp_loadings.loc[sel_factor].sort_values()
+    axes[1].barh(w.index, w.values, color=[plt.cm.tab10(3) if x > 0 else plt.cm.tab10(0) for x in w.values])
+    axes[1].axvline(0, color="black", lw=0.8)
+    axes[1].set(xlabel="Weight", title=f"{sel_factor}: composition weights")
+    plt.tight_layout()
+    plt.show()
 ```
+
+## Top genes per cell type
+
+Genes with the largest positive and negative weights in each expression view. Saved as `9_mcastra/outputs/files/immune_comp_centred_<factor>_loadings.csv`.
+
+```{python}
+os.makedirs("9_mcastra/outputs/files", exist_ok=True)
+loadings = {}
+n_top = 15
+for sel_factor in factors:
+    fl = pd.concat({v: gl.loc[sel_factor] for v, gl in gene_loadings.items()}, names=["view", "gene"]).rename("weight").reset_index()
+    fl.to_csv(f"9_mcastra/outputs/files/immune_comp_centred_{sel_factor.lower()}_loadings.csv", index=False)
+    loadings[sel_factor] = fl
+    top = (fl.sort_values("weight").groupby("view").apply(lambda d: pd.concat([d.head(n_top), d.tail(n_top)]), include_groups=False)
+           .reset_index(level=0))
+    fig, axes = plt.subplots(1, len(expr_views), figsize=(3.2 * len(expr_views), 9))
+    for ax, v in zip(axes, expr_views):
+        d = top[top["view"] == v]
+        ax.barh(d["gene"], d["weight"], color=[plt.cm.tab10(3) if x > 0 else plt.cm.tab10(0) for x in d["weight"]])
+        ax.axvline(0, color="black", lw=0.8)
+        ax.set_title(v)
+        ax.tick_params(axis="y", labelsize=8)
+    fig.suptitle(f"{sel_factor}: {direction[sel_factor]}")
+    plt.tight_layout()
+    plt.show()
+```
+
+Genes among the top 50 positive (or negative) weights in at least 3 cell types: shared parts of each programme.
+
+```{python}
+for sel_factor in factors:
+    fl = loadings[sel_factor]
+    ranked = fl.assign(rank_pos=fl.groupby("view")["weight"].rank(ascending=False), rank_neg=fl.groupby("view")["weight"].rank())
+    shared = pd.DataFrame({
+        "positive": ranked[ranked["rank_pos"] <= 50].groupby("gene")["view"].apply(lambda x: ", ".join(sorted(x))),
+        "negative": ranked[ranked["rank_neg"] <= 50].groupby("gene")["view"].apply(lambda x: ", ".join(sorted(x))),
+    })
+    for col in shared.columns:
+        d = shared[col].dropna()
+        d = d[d.str.count(",") >= 2]
+        print(f"{sel_factor}, {col} weights ({len(d)} genes):")
+        display(d.to_frame("views"))
+```
+
+## Pathways, hallmarks and transcription factors
+
+Enrichment of the gene weights of each view (ULM): PROGENy pathways, MSigDB hallmark gene sets and CollecTRI transcription factors. Positive score: the targets have positive weights (higher with the factor score). `*` BH-adjusted p < 0.05 within the view.
 
 ```{python}
 progeny = dc.op.progeny(organism="human", top=500)
+hallmark = dc.op.hallmark(organism="human")
+collectri = dc.op.collectri(organism="human")
+
+
+def enrichment(net, sel_factor, top_n=None):
+    res = mca.down.run_ulm_per_view(view_dict={v: gl.loc[[sel_factor]] for v, gl in gene_loadings.items()}, net=net)
+    acts = pd.DataFrame({v: r["pw_acts"].loc[sel_factor] for v, r in res.items()})
+    padj = pd.DataFrame({v: r["pw_padj"].loc[sel_factor] for v, r in res.items()})
+    if top_n:
+        keep = acts.abs().max(axis=1).nlargest(top_n).index
+        acts, padj = acts.loc[keep], padj.loc[keep]
+    return acts, padj
+
+
+def plot_enrichment(acts, padj, title, height):
+    lim = np.nanmax(np.abs(acts.values))
+    fig, ax = plt.subplots(figsize=(1 + 0.9 * acts.shape[1], height))
+    im = ax.imshow(acts.values, cmap="RdBu_r", vmin=-lim, vmax=lim, aspect="auto")
+    ax.set(xticks=range(acts.shape[1]), yticks=range(acts.shape[0]), yticklabels=acts.index, title=title)
+    ax.set_xticklabels(acts.columns, rotation=90)
+    for (i, j), q in np.ndenumerate(padj.values):
+        if q < 0.05:
+            ax.text(j, i, "*", ha="center", va="center")
+    fig.colorbar(im, ax=ax, label="ULM score", shrink=0.5)
+    plt.show()
+
+
+for sel_factor in factors:
+    plot_enrichment(*enrichment(progeny, sel_factor), f"{sel_factor}: PROGENy", 5)
+    hm_acts, hm_padj = enrichment(hallmark, sel_factor, top_n=25)
+    plot_enrichment(hm_acts.rename(index=lambda x: x.replace("HALLMARK_", "")), hm_padj, f"{sel_factor}: hallmarks (top 25)", 9)
+    plot_enrichment(*enrichment(collectri, sel_factor, top_n=30), f"{sel_factor}: CollecTRI TFs (top 30)", 10)
+```
+
+The same PROGENy pathways for all factors, for comparison:
+
+```{python}
 mcp_pws = mca.down.run_ulm_per_view(view_dict=gene_loadings, net=progeny)
 ```
 
@@ -343,7 +485,7 @@ mca.pl.plot_mcell_funcomics(
 )
 ```
 
-Loadings of the top JAK-STAT and NFkB target genes in each view:
+Loadings of the top JAK-STAT and NFkB target genes in each view (all factors):
 
 ```{python}
 tnfa = progeny[progeny["source"].isin(["JAK-STAT", "NFkB"])]
@@ -355,43 +497,41 @@ mca.pl.plot_features_per_view(df_dict=gene_loadings, features=top_genes_list, cm
 
 # Multicellular information networks
 
-How well the signature of one cell type (enrichment of its loadings for `sel_factor` in its pseudobulks) predicts the signatures of the others across samples (expression views only). Fitted without the patient random effect (it fails in mc-astra 0.1.0), so the network mixes within- and between-patient variation.
+How well the signature of one cell type (enrichment of its loadings for the factor in its pseudobulks) predicts the signatures of the others across samples (expression views only), for Factor7 and Factor6. Fitted without the patient random effect (it fails in mc-astra 0.1.0), so the network mixes within- and between-patient variation.
 
 ```{python}
-MINs = mca.down.get_multicell_net(
-    test_model=amodel,
-    sel_factor=sel_factor,
-    views=expr_views,
-    random_effect=None,  # "patient_id" fails in mc-astra 0.1.0 (TypeError in the variance decomposition)
-    standardize=True,
-    drop_na=True,
-    verbose=True,
-)
-```
-
-```{python}
-graph_viz = mca.pl.plot_mcell_network(
-    df=MINs["positive"],
-    weight_col="cor_estimate",
-    abs_cutoff=0.2,
-    keep_negative=False,
-    title=f"Coordination network - {sel_factor} (positive loadings)",
-    show_edge_labels=False,
-    save_path=None,
-    reciprocal_curvature=0.3,
-    default_curvature=0.4)
-```
-
-```{python}
-mca.pl.plot_interaction_tileplot(df=MINs["positive"],
-                                  value_col="cor_estimate", row_col="target", col_col="predictor",
-                                  cluster_by="rows",
-                                  same_order_for_rows_cols=True,
-                                  fill_missing_for_clustering=0.0,
-                                  cmap="RdBu_r", center=0.0, vlim=None,
-                                  show_values=True, value_decimals=2,
-                                  figsize=(5, 4), cbar_label="Importance",
-                                  linewidth=0.5, linecolor="lightgrey", text_kwargs=None)
+for sel_factor in factors:
+    MINs = mca.down.get_multicell_net(
+        test_model=amodel,
+        sel_factor=sel_factor,
+        views=expr_views,
+        random_effect=None,  # "patient_id" fails in mc-astra 0.1.0 (TypeError in the variance decomposition)
+        standardize=True,
+        drop_na=True,
+        verbose=False,
+    )
+    mca.pl.plot_mcell_network(
+        df=MINs["positive"],
+        weight_col="cor_estimate",
+        abs_cutoff=0.2,
+        keep_negative=False,
+        title=f"Coordination network - {sel_factor} (positive loadings)",
+        show_edge_labels=False,
+        save_path=None,
+        reciprocal_curvature=0.3,
+        default_curvature=0.4)
+    plt.show()
+    mca.pl.plot_interaction_tileplot(df=MINs["positive"],
+                                      value_col="cor_estimate", row_col="target", col_col="predictor",
+                                      cluster_by="rows",
+                                      same_order_for_rows_cols=True,
+                                      fill_missing_for_clustering=0.0,
+                                      cmap="RdBu_r", center=0.0, vlim=None,
+                                      show_values=True, value_decimals=2,
+                                      figsize=(5, 4), cbar_label="Importance",
+                                      linewidth=0.5, linecolor="lightgrey", text_kwargs=None)
+    plt.title(sel_factor)
+    plt.show()
 ```
 
 # Session info

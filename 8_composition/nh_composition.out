@@ -1,35 +1,37 @@
-Fri Nov 27 12:28:30 PM CET 2026
+Fri Dec  4 01:55:15 PM CET 2026
 == 8_composition
 
 Starting kkik_parse kernel...[IPKernelApp] WARNING | Kernel is running over TCP without encryption. All communication (including code and outputs) is sent in plain text and is susceptible to eavesdropping. Use IPC transport or launch with kernel manager-provisioned CurveZMQ keys to enable transport encryption.
 Done
 
 Executing '8_composition.quarto_ipynb'
-  Cell 1/25: ''...Done
-  Cell 2/25: ''...Done
-  Cell 3/25: ''...Done
-  Cell 4/25: ''...Done
-  Cell 5/25: ''...Done
-  Cell 6/25: ''...Done
-  Cell 7/25: ''...Done
-  Cell 8/25: ''...Done
-  Cell 9/25: ''...Done
-  Cell 10/25: ''...Done
-  Cell 11/25: ''...Done
-  Cell 12/25: ''...Done
-  Cell 13/25: ''...Done
-  Cell 14/25: ''...Done
-  Cell 15/25: ''...Done
-  Cell 16/25: ''...Done
-  Cell 17/25: ''...Done
-  Cell 18/25: ''...Done
-  Cell 19/25: ''...Done
-  Cell 20/25: ''...Done
-  Cell 21/25: ''...Done
-  Cell 22/25: ''...Done
-  Cell 23/25: ''...Done
-  Cell 24/25: ''...Done
-  Cell 25/25: ''...Done
+  Cell 1/27: ''...Done
+  Cell 2/27: ''...Done
+  Cell 3/27: ''...Done
+  Cell 4/27: ''...Done
+  Cell 5/27: ''...Done
+  Cell 6/27: ''...Done
+  Cell 7/27: ''...Done
+  Cell 8/27: ''...Done
+  Cell 9/27: ''...Done
+  Cell 10/27: ''...Done
+  Cell 11/27: ''...Done
+  Cell 12/27: ''...Done
+  Cell 13/27: ''...Done
+  Cell 14/27: ''...Done
+  Cell 15/27: ''...Done
+  Cell 16/27: ''...Done
+  Cell 17/27: ''...Done
+  Cell 18/27: ''...Done
+  Cell 19/27: ''...Done
+  Cell 20/27: ''...Done
+  Cell 21/27: ''...Done
+  Cell 22/27: ''...Done
+  Cell 23/27: ''...Done
+  Cell 24/27: ''...Done
+  Cell 25/27: ''...Done
+  Cell 26/27: ''...Done
+  Cell 27/27: ''...Done
 
 [1mpandoc [22m
   to: html
@@ -59,4 +61,4 @@ Executing '8_composition.quarto_ipynb'
 Output created: 8_composition.html
 
 EXIT: 0
-Fri Nov 27 12:29:33 PM CET 2026
+Fri Dec  4 01:56:24 PM CET 2026

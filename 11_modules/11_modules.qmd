@@ -151,8 +151,34 @@ for y in n.cumsum()[:-1]:
     ax.axhline(y, color="black", lw=1)
 for comp, y in zip(n.index, n.cumsum() - n / 2):
     ax.text(len(module_names) + 0.3, y, comp, va="center", ha="left", fontsize=12, rotation=270)
-dp.savefig(f"{figdir}/module_dotplot_all.pdf", bbox_inches="tight")
+plt.savefig(f"{figdir}/module_dotplot_all.pdf", bbox_inches="tight")
 plt.show()
+```
+
+## Dot plot of all cells, responders and non-responders
+
+The same dot plot drawn separately for the cells of responders and of non-responders (pre-colectomy biopsies only). The colour is scaled per module across both groups together (minimum and maximum of the mean score over all cell types of responders and non-responders), so colours can be compared between the two plots; dot size is the fraction of cells with a positive score within each group. Saved as `11_modules/outputs/figures/module_dotplot_all_{responders,non_responders}.pdf`.
+
+```{python}
+means = adata.obs.groupby(["patient_outcome", "cell_type_2"], observed=True)[module_names].mean()
+scaled = (means - means.min()) / (means.max() - means.min())  # per module, over both outcome groups
+for outcome, fname in [("Responder", "responders"), ("Non-responder", "non_responders")]:
+    a = adata[adata.obs["patient_outcome"] == outcome].copy()
+    a.obs["cell_type_2"] = a.obs["cell_type_2"].cat.remove_unused_categories()
+    order = ct_order[ct_order["cell_type_2"].isin(a.obs["cell_type_2"].cat.categories)]
+    dp = sc.pl.DotPlot(a, module_names, groupby="cell_type_2", categories_order=order["cell_type_2"].tolist(),
+                       expression_cutoff=0, dot_color_df=scaled.loc[outcome].reindex(order["cell_type_2"]), vmin=0, vmax=1,
+                       title=f"{outcome}s ({a.obs['patient_id'].nunique()} patients, {a.obs['sample'].nunique()} biopsies, {a.n_obs:,} cells)")
+    dp.style(cmap="magma_r").legend(colorbar_title="Mean score\n(scaled per module,\nboth groups)", size_title="Fraction of cells\nwith score > 0")
+    dp.make_figure()
+    ax = dp.get_axes()["mainplot_ax"]
+    n = order.groupby("cell_type_1", sort=False).size()
+    for y in n.cumsum()[:-1]:
+        ax.axhline(y, color="black", lw=1)
+    for comp, y in zip(n.index, n.cumsum() - n / 2):
+        ax.text(len(module_names) + 0.3, y, comp, va="center", ha="left", fontsize=12, rotation=270)
+    plt.savefig(f"{figdir}/module_dotplot_all_{fname}.pdf", bbox_inches="tight")
+    plt.show()
 ```
 
 ## Dot plot per compartment
