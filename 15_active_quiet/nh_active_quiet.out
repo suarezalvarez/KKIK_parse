@@ -1,0 +1,53 @@
+Wed Dec 16 02:53:31 PM CET 2026
+== 15_active_quiet
+
+Starting kkik_parse kernel...[IPKernelApp] WARNING | Kernel is running over TCP without encryption. All communication (including code and outputs) is sent in plain text and is susceptible to eavesdropping. Use IPC transport or launch with kernel manager-provisioned CurveZMQ keys to enable transport encryption.
+Done
+
+Executing '15_active_quiet.quarto_ipynb'
+  Cell 1/16: ''...Done
+  Cell 2/16: ''...Done
+  Cell 3/16: ''...Done
+  Cell 4/16: ''...Done
+  Cell 5/16: ''...Done
+  Cell 6/16: ''...Done
+  Cell 7/16: ''...Done
+  Cell 8/16: ''...Done
+  Cell 9/16: ''...Done
+  Cell 10/16: ''...Done
+  Cell 11/16: ''...Done
+  Cell 12/16: ''...Done
+  Cell 13/16: ''...Done
+  Cell 14/16: ''...Done
+  Cell 15/16: ''...Done
+  Cell 16/16: ''...Done
+
+[1mpandoc [22m
+  to: html
+  output-file: 15_active_quiet.html
+  standalone: true
+  embed-resources: true
+  section-divs: true
+  html-math-method: mathjax
+  wrap: none
+  default-image-extension: png
+  toc: true
+  variables: {}
+  
+[1mmetadata[22m
+  document-css: false
+  link-citations: true
+  date-format: long
+  lang: en
+  engines:
+    - path: /home/marsua/minstallation/miniforge3/share/quarto/extension-subtrees/julia-engine/_extensions/julia-engine/julia-engine.js
+  title: 'Differential expression active vs quiet biopsies: is there a detectable signal?'
+  author: Martín Suárez Álvarez
+  date: today
+  jupyter: kkik_parse
+  theme: minty
+  
+Output created: 15_active_quiet.html
+
+EXIT: 0
+Wed Dec 16 02:57:29 PM CET 2026

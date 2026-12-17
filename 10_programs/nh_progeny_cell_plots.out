@@ -1,0 +1,46 @@
+Wed Dec 16 05:21:24 PM CET 2026
+== 10_progeny_cell_plots
+
+Starting kkik_parse kernel...[IPKernelApp] WARNING | Kernel is running over TCP without encryption. All communication (including code and outputs) is sent in plain text and is susceptible to eavesdropping. Use IPC transport or launch with kernel manager-provisioned CurveZMQ keys to enable transport encryption.
+Done
+
+Executing '10_progeny_cell_plots.quarto_ipynb'
+  Cell 1/9: ''...Done
+  Cell 2/9: ''...Done
+  Cell 3/9: ''...Done
+  Cell 4/9: ''...Done
+  Cell 5/9: ''...Done
+  Cell 6/9: ''...Done
+  Cell 7/9: ''...Done
+  Cell 8/9: ''...Done
+  Cell 9/9: ''...Done
+
+[1mpandoc [22m
+  to: html
+  output-file: 10_progeny_cell_plots.html
+  standalone: true
+  embed-resources: true
+  section-divs: true
+  html-math-method: mathjax
+  wrap: none
+  default-image-extension: png
+  toc: true
+  variables: {}
+  
+[1mmetadata[22m
+  document-css: false
+  link-citations: true
+  date-format: long
+  lang: en
+  engines:
+    - path: /home/marsua/minstallation/miniforge3/share/quarto/extension-subtrees/julia-engine/_extensions/julia-engine/julia-engine.js
+  title: 'PROGENy and pathway genes per cell type: plots'
+  author: Martín Suárez Álvarez
+  date: today
+  jupyter: kkik_parse
+  theme: minty
+  
+Output created: 10_progeny_cell_plots.html
+
+EXIT: 0
+Wed Dec 16 05:21:47 PM CET 2026

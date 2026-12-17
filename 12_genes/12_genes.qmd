@@ -1,0 +1,332 @@
+---
+title: "Plot individual genes"
+author: "Martín Suárez Álvarez"
+date: today
+format:
+    html:
+        embed-resources: true
+        code-fold: true
+        theme: minty
+        toc: true
+jupyter: kkik_parse
+---
+
+
+# Pre
+
+::: {.callout-note}
+The `uv` python interpreter lives in `~/minstallation/.venvs/KKIK_parse/bin/python`
+
+Render from the project root after `7_merge`:
+
+```bash
+bash 12_genes/run_genes.sh
+```
+:::
+
+```{python}
+import scanpy as sc
+import pandas as pd
+import numpy as np
+import os
+import matplotlib.pyplot as plt
+import plotnine as gg
+import session_info
+import matplotlib.colors as mcolors
+from scipy import sparse
+
+```
+
+Figure settings:
+
+```{python}
+plt.rcParams["font.sans-serif"] = "Nimbus sans"
+# discrete colours: matplotlib tab10, or tab20 when a plot has more than 10 categories
+import matplotlib.colors as mcolors
+
+tab10 = [mcolors.to_hex(c) for c in plt.cm.tab10.colors]
+tab20 = [mcolors.to_hex(c) for c in plt.cm.tab20.colors]
+
+```
+
+Read compartments
+
+```{python}
+merged = sc.read_h5ad("7_merge/outputs/files/sc.h5ad")
+objects = {"cell_type_1": (merged, "cell_type_1", "All cells")}
+for comp in ["Immune", "Stromal", "Epithelial"]:
+    a = sc.read_h5ad(f"6_annotation/outputs/{comp}/files/sc.h5ad")
+    a = a[a.obs_names.isin(merged.obs_names)].copy()  # cells kept in 7_merge
+    a.obs["cell_type_2"] = (
+        merged.obs.loc[a.obs_names, "cell_type_2"].astype(str).values
+    )  # final labels
+    objects[comp] = (a, "cell_type_2", comp)
+```
+
+Def functions:
+
+```{python}
+
+def draw_umap(ax, a, level, title, labelsize=13, size=6, wrap=False):
+    if wrap:  # on-data labels broken at the underscores, so that they stay narrow
+        a.obs["umap_label"] = a.obs[level].cat.rename_categories(
+            lambda c: c.replace("_", "\n")
+        )
+        a.uns["umap_label_colors"] = a.uns[f"{level}_colors"]
+        level = "umap_label"
+    sc.pl.embedding(
+        a,
+        basis="umap_harmony",
+        color=level,
+        ax=ax,
+        show=False,
+        frameon=False,
+        size=size,
+        title=title,
+        legend_loc="on data",
+        legend_fontsize=labelsize,
+        legend_fontoutline=3,
+    )
+    ax.set_aspect("equal")
+
+
+def draw_dotplot(ax, a, level, genes, legend_width=1.8, legend=True, order=None):
+    dp = sc.pl.DotPlot(
+        a, genes, groupby=level, layer="lognorm", standard_scale="var", ax=ax,
+        categories_order=order, cmap="magma_r",
+    )
+    dp.legend(
+        show=legend,
+        colorbar_title="mean expression\n(scaled per gene)",
+        size_title="fraction of cells\nexpressing (%)",
+        width=legend_width,
+    )
+    dp.make_figure()
+    return dp
+```
+
+
+```{python}
+fig, axes = plt.subplots(1, 2)
+axes = axes.flatten()
+for ax, level, title in zip(
+    axes, ["cell_type_2", "CYP27A1"], ["cell_type_2", "CYP27A1"]
+):
+    draw_umap(
+        ax,
+        merged,
+        level,
+        title=title,
+    )
+```
+
+
+```{python}
+gois_r = [
+    "CYP27A1",
+    "MSLN",
+    "MAOB",
+    "UGT1A1",
+    "ACER2",
+    "DPP4",
+    "FZD7",
+    "PLEKHH2",
+    "SOX6",
+    "TNFRSF19",
+    "ID4",
+    "EDA2R",
+    "ABCA8",
+    "FSD1L",
+    "KCNMB4",
+    "PCDHB4",
+    "NPIPA5",
+    "C1QTNF7",
+    "IL17RD",
+    "PLA2R1",
+]
+
+genes = [g for g in gois_r if g in merged.var_names]
+ct_order = (
+    merged.obs[["cell_type_1", "cell_type_2"]]
+    .drop_duplicates()
+    .sort_values(["cell_type_1", "cell_type_2"])
+)
+fig, axes = plt.subplots(
+    1, 1, figsize=(len(genes) * 0.28 + 2.5, len(ct_order) * 0.22 + 1.2)
+)
+dp = draw_dotplot(
+    ax=axes,
+    a=merged,
+    level="cell_type_2",
+    genes=genes,
+    order=ct_order["cell_type_2"].tolist(),
+)
+ax = dp.get_axes()["mainplot_ax"]
+n = ct_order.groupby("cell_type_1", sort=False).size()
+for y in n.cumsum()[:-1]:  # lines between compartments
+    ax.axhline(y, color="black", lw=1)
+for comp, y in zip(n.index, n.cumsum() - n / 2):
+    ax.text(
+        len(genes) + 0.3, y, comp, va="center", ha="left", fontsize=12, rotation=270
+    )
+os.makedirs("12_genes/outputs/figures", exist_ok=True)
+
+plt.savefig("12_genes/outputs/figures/dotplot_gois_r.pdf", bbox_inches="tight")
+plt.show()
+```
+
+
+
+```{python}
+gois_nr = [
+    "SMIM33",
+    "CAPN8",
+    "AURKB",
+    "PLK1",
+    "CDC20",
+    "LIPG",
+    "BUB1",
+    "CCNB1",
+    "GINS4",
+    "TNIP3",
+    "GLYATL1",
+    "MTNR1A",
+    "ACP3",
+    "SRD5A3",
+    "NOS2",
+    "RND1",
+    "DEFB4A",
+    "PDE11A",
+    "BEX5",
+    "C4A",
+]
+
+genes = [g for g in gois_nr if g in merged.var_names]
+ct_order = (
+    merged.obs[["cell_type_1", "cell_type_2"]]
+    .drop_duplicates()
+    .sort_values(["cell_type_1", "cell_type_2"])
+)
+fig, axes = plt.subplots(
+    1, 1, figsize=(len(genes) * 0.28 + 2.5, len(ct_order) * 0.22 + 1.2)
+)
+dp = draw_dotplot(
+    ax=axes,
+    a=merged,
+    level="cell_type_2",
+    genes=genes,
+    order=ct_order["cell_type_2"].tolist(),
+)
+ax = dp.get_axes()["mainplot_ax"]
+n = ct_order.groupby("cell_type_1", sort=False).size()
+for y in n.cumsum()[:-1]:  # lines between compartments
+    ax.axhline(y, color="black", lw=1)
+for comp, y in zip(n.index, n.cumsum() - n / 2):
+    ax.text(
+        len(genes) + 0.3, y, comp, va="center", ha="left", fontsize=12, rotation=270
+    )
+
+plt.savefig("12_genes/outputs/figures/dotplot_gois_nr.pdf", bbox_inches="tight")
+plt.show()
+```
+
+
+# Expression of `gois_r` and `gois_nr` over time
+
+Pseudobulk per biopsy and `cell_type_2`: raw counts (`counts` layer) summed over the cells, as log2(CPM + 1), with CPM relative to all genes of that cell type in that biopsy. Pseudobulks with fewer than 20 cells are left out. Pre-colectomy biopsies only (colectomy specimens and post-colectomy stump samples excluded). Days from admission = `visit_date - baseline_date`. One line per patient through its visits; when a visit has both an inflamed and a non-inflamed biopsy, the line goes through the inflamed one and the non-inflamed one is shown as a triangle only.
+
+```{python}
+
+my_theme = gg.theme(
+    text=gg.element_text(family="Nimbus sans"),
+    panel_grid_major=gg.element_blank(),
+    panel_grid_minor=gg.element_blank(),
+    panel_border=gg.element_rect(color="black", fill="none", size=0.5 * 72.27 / 25.4),
+    panel_background=gg.element_blank(),
+    legend_text=gg.element_text(size=16),
+    legend_title=gg.element_text(size=16),
+    axis_title=gg.element_text(size=16),
+    axis_text=gg.element_text(size=16, color="black"),
+    axis_line=gg.element_blank(),
+    plot_title=gg.element_text(size=16),
+    strip_background=gg.element_blank(),
+    strip_text=gg.element_text(size=16),
+)
+figdir = "12_genes/outputs/figures"
+os.makedirs(figdir, exist_ok=True)
+
+meta = pd.read_csv("../../KKIK_crossmodalities/metadata/KKIK_samples_all_modalities.csv")
+meta = meta[meta["modality"] == "scRNAseq_PARSE"].copy()
+for c in ["visit_date", "baseline_date"]:
+    meta[c] = pd.to_datetime(meta[c])
+meta["days"] = (meta["visit_date"] - meta["baseline_date"]).dt.days
+meta["sample"] = meta["sample_id"].replace({"KS2015_T3_1": "KS2015_T3"})  # Parse sample name
+biop = meta[~meta["colectomy_specimen_master"] & ~meta["after_colectomy"]].set_index("sample")
+
+patients = sorted(biop["patient_id"].unique())
+pat_cols = dict(zip(patients, [c for i, c in enumerate(tab10) if i not in (0, 3)]))  # tab10 without blue and red
+infl_shapes = {"inflamed": "o", "non_inflamed": "^"}
+
+gois_r_nr = gois_r + [g for g in gois_nr if g not in gois_r]  # both gene lists
+
+# pseudobulk: sum counts per sample x cell_type_2
+a = merged[merged.obs["sample"].isin(biop.index)]
+genes = [g for g in gois_r_nr if g in a.var_names]
+groups = a.obs["sample"].astype(str) + "|" + a.obs["cell_type_2"].astype(str)
+codes, uniq = pd.factorize(groups)
+ind = sparse.csr_matrix((np.ones(len(codes)), (codes, np.arange(len(codes)))), shape=(len(uniq), len(codes)))
+counts = a.layers["counts"]
+lib = np.asarray(ind @ counts.sum(axis=1)).ravel()
+sub = ind @ counts[:, a.var_names.get_indexer(genes)]
+sub = sub.toarray() if sparse.issparse(sub) else np.asarray(sub)
+pb = pd.DataFrame(np.log2(sub / lib[:, None] * 1e6 + 1), index=uniq, columns=genes)
+pb["n_cells"] = np.bincount(codes)
+pb[["sample", "cell_type_2"]] = pb.index.to_series().str.split("|", expand=True).values
+pb = pb[pb["n_cells"] >= 20].join(biop[["patient_id", "days", "inflammation", "visit_date"]], on="sample")
+long = pb.melt(id_vars=["sample", "cell_type_2", "n_cells", "patient_id", "days", "inflammation", "visit_date"],
+               value_vars=genes, var_name="gene", value_name="log2cpm")
+# line through one biopsy per visit (the inflamed one when both exist)
+line = long.sort_values("inflammation").drop_duplicates(["gene", "cell_type_2", "patient_id", "visit_date"])
+ct_order = merged.obs["cell_type_2"].cat.categories if hasattr(merged.obs["cell_type_2"], "cat") else sorted(pb["cell_type_2"].unique())
+long["cell_type_2"] = pd.Categorical(long["cell_type_2"], ct_order)
+line["cell_type_2"] = pd.Categorical(line["cell_type_2"], ct_order)
+print(len(genes), "of", len(gois_r_nr), "genes found;", pb["sample"].nunique(), "biopsies")
+```
+
+```{python}
+#| output: asis
+def gene_time_plot(g):
+    d, l = long[long["gene"] == g], line[line["gene"] == g]
+    return (
+        gg.ggplot(d, gg.aes("days", "log2cpm", color="patient_id"))
+        + gg.geom_line(gg.aes(group="patient_id"), data=l, size=0.8)
+        + gg.geom_point(gg.aes(shape="inflammation"), size=3)
+        + gg.facet_wrap("cell_type_2", ncol=6, scales="free_y")
+        + gg.scale_color_manual(values=pat_cols)
+        + gg.scale_shape_manual(values=infl_shapes)
+        + gg.labs(
+            x="Days from admission",
+            y="log2(CPM + 1)",
+            color="Patient",
+            shape="",
+            title=g,
+        )
+        + gg.theme_bw()
+        + my_theme
+        + gg.theme(figure_size=(22, 11), strip_text=gg.element_text(size=12))
+    )
+
+
+print("::: {.panel-tabset}\n")
+for g in genes:
+    print(f"\n## {g}\n")
+    p = gene_time_plot(g)
+    p.save(f"{figdir}/time_{g}.pdf", verbose=False)
+    p.show()
+print("\n:::\n")
+```
+
+
+```{python}
+session_info.show()
+```

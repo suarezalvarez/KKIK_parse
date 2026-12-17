@@ -1,0 +1,332 @@
+---
+title: "MOFA-FLEX manual exploration(horseshoe, K = 10): inflammation and disease activity"
+author: "Martín Suárez Álvarez"
+date: today
+format:
+    html:
+        embed-resources: true
+        code-fold: true
+        theme: minty
+        toc: true
+jupyter: kkik_parse
+---
+
+```{python}
+import warnings
+
+warnings.filterwarnings("ignore", category=FutureWarning)
+warnings.filterwarnings("ignore", category=UserWarning)
+warnings.filterwarnings("ignore", category=RuntimeWarning)
+warnings.filterwarnings("ignore", category=SyntaxWarning)
+
+import math
+import os
+import re
+import decoupler as dc
+import matplotlib.colors as mcolors
+import matplotlib.pyplot as plt
+import mc_astra as mca
+import mofaflex as mf
+import mudata as md
+import numpy as np
+import pandas as pd
+import plotnine as gg
+import scanpy as sc
+import session_info
+import torch
+from scipy import sparse, stats
+
+torch.set_num_threads(16)
+plt.rcParams["font.sans-serif"] = "Nimbus sans"
+my_theme = gg.theme(
+    text=gg.element_text(family="Nimbus sans"),
+    panel_grid_major=gg.element_blank(),
+    panel_grid_minor=gg.element_blank(),
+    panel_border=gg.element_rect(color="black", fill="none", size=0.5 * 72.27 / 25.4),
+    panel_background=gg.element_blank(),
+    legend_text=gg.element_text(size=16),
+    legend_title=gg.element_text(size=16),
+    axis_title=gg.element_text(size=16),
+    axis_text=gg.element_text(size=16, color="black"),
+    axis_line=gg.element_blank(),
+    plot_title=gg.element_text(size=16),
+    strip_background=gg.element_blank(),
+    strip_text=gg.element_text(size=16),
+)
+tab10 = [mcolors.to_hex(c) for c in plt.cm.tab10.colors]
+resdir, figdir = "9_mcastra/outputs/files", "9_mcastra/outputs/figures"
+os.makedirs(resdir, exist_ok=True)
+os.makedirs(figdir, exist_ok=True)
+k = 10
+```
+
+
+# Read data
+```{python}
+adata = sc.read_h5ad("7_merge/outputs/files/sc.h5ad")
+sc.pl.embedding(
+    adata,
+    basis="umap_harmony",
+    color=["cell_type_1", "cell_type_2", "condition", "patient_id"],
+)
+```
+
+# Build multicellular views fromn pseudobulked samples
+
+
+```{python}
+# We extract the metadata based on our column that is the reference
+# Filter adata to only include ileum
+# Process adata_raw
+metadata = mca.up.extract_metadata_from_obs(obs=adata.obs, groupby="sample", sort=False)
+
+pdata_ct1 = dc.pp.pseudobulk(
+    adata, sample_col="sample", groups_col="cell_type_1", layer="counts"
+)
+```
+
+
+## Filter out contaminants
+
+```{python}
+contaminants_dict = mca.up.get_contaminant_genes(
+    pdata_ct1,
+    view_group="cell_type_1",
+    min_count=10,
+    min_total_count=20,
+    large_n=10,
+    min_prop=0.4,
+    lfc_threshold=3,
+    p_threshold=0.001,
+)
+
+[print(i, ": ", j[0:5], len(j)) for i, j in contaminants_dict.items()]
+```
+
+
+```{python}
+pdata_ct1.obs = pdata_ct1.obs.set_index("sample", drop=False)
+pdata_ct1.obs.index.name = None
+
+# Make list of adatas per pseudobulk cell type
+anndata_dict = mca.up.split_anndata_by_celltype(pdata=pdata_ct1, grouping="cell_type_1")
+
+# Adding gene expression total counts - TODO add to upstream as a function
+for _cell_type, adata_raw in anndata_dict.items():
+    # Sum across observations (rows) for each gene (column)
+    if hasattr(adata_raw.X, "toarray"):
+        # Sparse matrix case
+        total_counts = adata_raw.X.sum(axis=0).A1  # returns 1D array
+    else:
+        total_counts = adata_raw.X.sum(axis=0)  # numpy array
+
+    # Add to .var
+    adata_raw.var["total_counts"] = total_counts
+```
+
+# Filter views
+
+## By ncells
+
+
+```{python}
+# Making filters
+mca.up.filt.filter_anndata_by_ncells(anndata_dict, min_cells=20)
+```
+
+## By samples
+
+```{python}
+n_samples = len(metadata.index)
+min_samples = math.trunc(n_samples * 0.4)
+mca.pl.plot_view_samples(anndata_dict, min_samples=min_samples)
+mca.up.filt.filter_views_by_samples(anndata_dict, min_rows=min_samples)
+```
+
+## Filter genes
+
+```{python}
+for view in anndata_dict.keys():
+    dc.pl.filter_by_expr(
+        anndata_dict[view],
+        min_count=20,
+        min_total_count=20,
+        large_n=0,
+        min_prop=0.4,
+    )
+```
+
+## Final preprocessing
+
+```{python}
+mca.up.filt.filter_genes_byexpr(anndata_dict, min_count=20, min_prop=0.4)
+mca.up.filt.filter_views_by_genes(anndata_dict, min_genes_per_view=100)
+mca.up.filt.filter_samples_by_coverage(anndata_dict, threshold=0, min_prop=0.90)
+mca.up.filt.filter_views_by_samples(anndata_dict, min_rows=min_samples)
+mca.up.utils.save_raw_counts(anndata_dict, layer_name="raw_counts")
+mca.up.norm_log(
+    anndata_dict,
+    target_sum=1e6,
+    exclude_highly_expressed=False,
+    max_value=None,
+    center=True,
+)
+mca.up.filter_hvgs(anndata_dict, groupby=None, ngroups_cut=None)
+mca.up.filter_smpls_by_nview(anndata_dict, min_views=2)
+```
+
+known contaminants:
+
+```{python}
+ig_genes = [
+    g
+    for g in pdata_ct1.var_names
+    if re.match(r"^(IG[HKL][VJ]|IG[KL]C|IGH[AGME]\d?$|IGHD$|JCHAIN$)", g)
+]
+for view in [
+    v for v in contaminants_dict if not (v.startswith("PC_") or v == "Immune")
+]:
+    contaminants_dict[view] = list(set(contaminants_dict[view]) | set(ig_genes))
+contaminants_dict = {
+    ct: genes for ct, genes in contaminants_dict.items() if ct in anndata_dict
+}
+mca.up.filter_genes_by_celltype(anndata_dict, contaminants_dict)
+```
+
+# Fit the model
+
+
+```{python}
+# This is necessary before any model fit! Only once: re-running it prefixes the gene
+# names again ("Immune:Immune:GENE") and the fit fails with "No objects to concatenate"
+if not all(a.var_names[0].startswith(f"{v}:") for v, a in anndata_dict.items()):
+    mca.up.utils.append_view_to_var(anndata_dict)
+
+mdata = md.MuData(anndata_dict)
+
+# Fitting model
+model = mf.terms.MofaFlex(n_factors=10, weight_prior="Horseshoe", init_factors="pca")
+model.fit(
+    mdata,
+    seed=42,
+    save_path=False,
+    lr=0.01,
+    early_stopper_patience=1000,
+    likelihoods="Normal",
+)
+```
+
+# Explore model
+
+## Convert to adata
+
+```{python}
+amodel = mca.down.model_to_anndata(
+    anndata_dict=anndata_dict,
+    metadata=metadata,
+    model=model,
+)
+```
+
+Append the clinical metadata of the cross-modality table (Parse samples) to `amodel.obs`; columns already in `amodel.obs` are kept as they are.
+
+```{python}
+clin = pd.read_csv(
+    "../../KKIK_crossmodalities/metadata/KKIK_samples_all_modalities.csv"
+)
+clin = clin[clin["modality"] == "scRNAseq_PARSE"].copy()
+clin["sample"] = clin["sample_id"].replace(
+    {"KS2015_T3_1": "KS2015_T3"}
+)  # Parse sample name
+clin = clin.set_index("sample")
+amodel.obs = amodel.obs.join(
+    clin.drop(columns=clin.columns.intersection(amodel.obs.columns))
+)
+amodel.obs.head()
+```
+
+## Get associations
+
+
+```{python}
+all_assocs = mca.down.get_pval_matrix(
+    amodel,
+    ["condition", "albumin", "endo_desc_sigmoid", "on_iv_betapred_at_collection"],
+)
+mca.pl.plot_pval_tiles(
+    all_assocs, title="MOFA 5 factors - P-value matrix", star_threshold=0.05
+)
+plt.show()
+```
+
+# Characterize factor 6
+
+```{python}
+sc.pl.violin(amodel, ["Factor2","Factor4"], groupby="condition", rotation=90, size=3, dodge=False)
+```
+
+## Factor loadings
+
+
+```{python}
+# Characterizing Factor Loadings
+# First we need to make the gene loadings a pandas DataFrame with named columns and indexes
+
+# Wrap as DataFrame for readability - This could be a function - users will forget to do this
+gene_loadings = pd.DataFrame(
+    amodel.varm["gene_loadings"], columns=amodel.uns["gene_loadings_columns"]
+)
+gene_loadings.index = amodel.var.index.to_list()
+
+# Make a dictionary of gene expression data
+gene_loadings = mca.down.split_by_view(gene_loadings)
+```
+
+
+```{python}
+# Now you can run decoupler for each matrix of gene loadings
+progeny = dc.op.progeny(organism="human", top=500)
+mcp_pws = mca.down.run_ulm_per_view(view_dict=gene_loadings, net=progeny)
+```
+
+
+```{python}
+mca.pl.plot_mcell_funcomics(
+    result_dict=mcp_pws,
+    result_key="pw_acts",
+    pval_key="pw_padj",
+    p_threshold=0.05,
+    top_n=5,
+    cmap="coolwarm",
+    figsize=(14, 3),
+    ytick_rotation=0,
+    use_var=True,
+    share_color_scale=True,
+    center=0.0,
+)
+```
+
+
+
+# Per gene, progeny
+```{python}
+# Get top 10 genes by weight per source
+tnfa = progeny[progeny["source"].isin(["JAK-STAT", "NFkB"])]
+tnfa = tnfa[tnfa["weight"] > 0]
+# Make it absolute and get top 20
+tnfa["weight"] = tnfa["weight"].abs()
+
+top_genes = (
+    tnfa.groupby("source", group_keys=False)
+    .apply(lambda x: x.nlargest(35, "weight"))
+    .reset_index(drop=True)
+)
+
+top_genes_list = top_genes["target"].tolist()
+
+
+# Keep only genes present in pathway_membership index
+mca.pl.plot_features_per_view(
+    df_dict=gene_loadings, features=top_genes_list, cmap="RdBu_r", figsize=(8, 3)
+)
+```

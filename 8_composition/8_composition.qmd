@@ -866,8 +866,10 @@ os.makedirs(figdir, exist_ok=True)
 patient_colors = dict(zip(samples["patient_id"].unique(), [c for i, c in enumerate(tab10) if i not in (0, 3)]))
 
 
-def trajectory_plot(table, title, legend=True, tag=None, labels=True, figure_size=(10, 8)):
-    """PC1 vs PC2 of a CLR table; samples of the same patient joined in time order (labels: timepoints)."""
+def trajectory_plot(table, title, legend=True, tag=None, labels=True, figure_size=(10, 8), color="patient_id", colors=None):
+    """PC1 vs PC2 of a CLR table; samples of the same patient joined in time order (labels: timepoints).
+    Points and labels coloured by `color` (default: patient) with the palette `colors`."""
+    colors = patient_colors if colors is None else colors
     scores, _, var_ratio = run_pca(table)
     df = scores[["PC1", "PC2"]].join(samples)
     # arrows from every sample of a collection date to every sample of the next date of the same
@@ -909,14 +911,14 @@ def trajectory_plot(table, title, legend=True, tag=None, labels=True, figure_siz
             size=1.2, color="lightgrey", linetype="dashed",
         )
         # colour: patient; shape: condition
-        + gg.geom_point(gg.aes(color="patient_id", fill="patient_id", shape="condition"), size=5, stroke=0)
+        + gg.geom_point(gg.aes(color=color, fill=color, shape="condition"), size=5, stroke=0)
         + (
-            gg.geom_text(gg.aes(label="timepoint", color="patient_id"), size=12, nudge_y=nudge, show_legend=False)
+            gg.geom_text(gg.aes(label="timepoint", color=color), size=12, nudge_y=nudge, show_legend=False)
             if labels
             else None
         )
-        + gg.scale_color_manual(values=patient_colors, breaks=list(patient_colors))
-        + gg.scale_fill_manual(values=patient_colors, breaks=list(patient_colors))
+        + gg.scale_color_manual(values=colors, breaks=list(colors))
+        + gg.scale_fill_manual(values=colors, breaks=list(colors))
         + gg.scale_shape_manual(values={"Inflamed": "o", "Non-inflamed": "^"})
         + gg.theme_bw()
         + my_theme
@@ -924,8 +926,8 @@ def trajectory_plot(table, title, legend=True, tag=None, labels=True, figure_siz
         + gg.labs(
             x=f"PC1 ({100 * var_ratio[0]:.1f}%)",
             y=f"PC2 ({100 * var_ratio[1]:.1f}%)",
-            color="patient",
-            fill="patient",
+            color="patient" if color == "patient_id" else "response",
+            fill="patient" if color == "patient_id" else "response",
             shape="condition",
             title=title,
             tag=tag,
@@ -996,6 +998,194 @@ mpl_fig = a4_x2.draw()
 mpl_fig.savefig(f"{figdir}/composition_A4_x2.pdf")
 display(mpl_fig)
 plt.close(mpl_fig)
+```
+
+# CLR PCA centred per patient
+
+The PCA above mixes differences between patients with changes within a patient, and the patients separate strongly. Here each CLR-transformed proportion is centred on the mean of the patient before the PCA, so every patient sits around (0, 0) and the components describe how the composition **moves within patients**. If patients follow a common trajectory (e.g. from active disease to remission), their arrows should point the same way along a component.
+
+- Pre-colectomy biopsies only (colectomy specimens and stump samples excluded), patients with at least 2 biopsies (KS2107 has one and drops out).
+- CLR as above (computed per sample, pseudocount `{python} pseudocount`), then centred per patient. Within-compartment versions use the `cell_type_2` composition of each compartment; "all cells" uses `cell_type_2` over all cells.
+- Arrows join consecutive visits of a patient; dashed lines join same-day biopsies (inflamed and non-inflamed).
+- Below the plots: repeated-measures correlation (rmcorr) of PC1-PC3 with the Mayo sub-score of the segment, albumin and days from admission. Both the clinical value and the score are centred on the patient mean (patients with at least 2 values), and r is the Pearson correlation of the centred values. Centring uses one degree of freedom per patient, so the test uses df = n − patients − 1 instead of n − 2. A patient with two biopsies gives two mirror-image points that carry one independent observation, and a plain correlation test on the centred values would treat them as two, giving p values about 10 times too small here. The rmcorr p equals the p of the albumin term in `PC ~ patient + albumin`, and it agrees with a permutation test that shuffles the clinical values within patients.
+- The result is a **pooled within-patient** association: when a patient's value is above their own mean, is their score above their own mean too? It assumes a common slope across patients and says nothing about differences between patients. Exploratory, no correction.
+
+Each PCA is drawn twice, coloured by patient and by response (blue: responder, red: non-responder; same arrows and labels; condition is given by the shape). Saved as `clr_centred_pca_cell_type_2_<compartment>.pdf`, `clr_centred_pca_cell_type_2_<compartment>_response.pdf` and `clr_centred_pca_loadings_cell_type_2_<compartment>.pdf`, scores in `clr_centred_pca_cell_type_2_<compartment>.csv`.
+
+```{python}
+for c in ["visit_date", "baseline_date"]:
+    clin[c] = pd.to_datetime(clin[c])
+clin["days"] = (clin["visit_date"] - clin["baseline_date"]).dt.days
+pid_all = samples.loc[biopsies, "patient_id"]
+centred_bx = biopsies[(pid_all.map(pid_all.value_counts()) > 1).values]
+pid_c = samples.loc[centred_bx, "patient_id"]
+
+
+def centre(table):
+    t = table.loc[centred_bx]
+    return t - t.groupby(pid_c).transform("mean")
+
+
+def rmcorr_data(var, score):
+    """Clinical value and score, both centred per patient (patients with >= 2 values), and rmcorr r, p."""
+    x = clin.loc[centred_bx, var].dropna().astype(float)
+    p_ = pid_c.loc[x.index]
+    keep = p_.map(p_.value_counts()) > 1
+    x, p_ = x[keep], p_[keep]
+    xc = x - x.groupby(p_).transform("mean")
+    yc = score.loc[x.index] - score.loc[x.index].groupby(p_).transform("mean")
+    r = np.corrcoef(xc, yc)[0, 1]
+    df = len(xc) - p_.nunique() - 1
+    pv = 2 * stats.t.sf(abs(r) * np.sqrt(df / (1 - r**2)), df)
+    return xc, yc, r, pv, p_.nunique()
+
+
+# response colours: responder tab10 blue (#1f77b4), non-responder tab10 red (#d62728)
+outcome_colors = {"Responder": tab10[0], "Non-responder": tab10[3]}
+centred_figs, centred_scores, pc_clin = {}, {}, []
+for compartment in ["all cells"] + compartments:
+    table = centre(clr_tables[("cell_type_2", compartment)])
+    scores, loadings, var_ratio = run_pca(table)
+    centred_scores[compartment] = (scores, var_ratio)
+    scores.to_csv(f"{resdir}/clr_centred_pca_cell_type_2_{compartment.replace(' ', '_')}.csv")
+    centred_figs[compartment] = (
+        trajectory_plot(table, f"{compartment} (cell_type_2), centred per patient"),
+        trajectory_plot(table, f"{compartment} (cell_type_2), centred per patient", color="patient_outcome", colors=outcome_colors),
+        loadings_plot(loadings, title=f"{compartment} (cell_type_2), centred per patient", figure_size=(14, 8)),
+    )
+    for var in ["Mayo", "albumin", "days"]:
+        for pc in ["PC1", "PC2", "PC3"]:
+            xc, _, r, pv, k = rmcorr_data(var, scores[pc])
+            pc_clin.append({"cells": compartment, "PC": f"{pc} ({100 * var_ratio[int(pc[2]) - 1]:.0f}%)",
+                            "variable": var, "n": len(xc), "patients": k, "r_rm": round(r, 2), "p": round(pv, 3)})
+pc_clin = pd.DataFrame(pc_clin)
+pc_clin.to_csv(f"{resdir}/clr_centred_pca_vs_clinical.csv", index=False)
+print(len(centred_bx), "biopsies,", pid_c.nunique(), "patients")
+```
+
+```{python}
+#| output: asis
+print("::: {.panel-tabset}\n")
+for compartment, (traj, traj_resp, load) in centred_figs.items():
+    print(f"\n## {compartment}\n")
+    name = f"clr_centred_pca_cell_type_2_{compartment.replace(' ', '_')}"
+    traj.save(f"{figdir}/{name}.pdf", verbose=False)
+    traj_resp.save(f"{figdir}/{name}_response.pdf", verbose=False)
+    load.save(f"{figdir}/{name.replace('pca', 'pca_loadings')}.pdf", verbose=False)
+    traj.show()
+    traj_resp.show()
+    load.show()
+    t = pc_clin[pc_clin["cells"] == compartment].pivot(index="PC", columns="variable", values=["r_rm", "p"])
+    print(t.to_html())
+print("\n:::\n")
+```
+
+## PC1 vs Mayo and albumin
+
+PC1 of each patient-centred PCA against the Mayo sub-score of the segment and albumin, both centred on the patient mean (the values used in the rmcorr tests above; patients with at least 2 values). Colour: patient; shape: condition. Coloured lines: least-squares fit within each patient (patients whose value doesn't change have no line), so it is visible which patients carry the association. Panel titles give the rmcorr r, p and number of patients. Saved as `clr_centred_pc1_vs_clinical.pdf`.
+
+Reading for albumin: immune PC1 (and all-cells PC2) rise with albumin within patients, but the association rests mainly on the three patients with large albumin changes (KS2102, KS2104, KS2209: 8-13 g/L). KS2208 agrees: its albumin falls over follow-up, and so does PC1, which separates albumin from time. KS2015 and KS2201 go the other way with albumin changes of only 1 and 4 g/L. Three of the four KS2110 biopsies share the same albumin, so their spread in PC1 is sampling (two are same-day inflamed / non-inflamed biopsies).
+
+```{python}
+#| fig-width: 12
+#| fig-height: 18
+rows = []
+for compartment, (scores, var_ratio) in centred_scores.items():
+    for var, lab in [("Mayo", "Mayo (segment)"), ("albumin", "Albumin (g/L)")]:
+        xc, yc, r, pv, k = rmcorr_data(var, scores["PC1"])
+        rows.append(pd.DataFrame({
+            "value": xc, "PC1": yc,
+            "patient_id": samples.loc[xc.index, "patient_id"], "condition": samples.loc[xc.index, "condition"],
+            "panel": f"{compartment} PC1 ({100 * var_ratio[0]:.0f}%), {lab}:\nrmcorr r {r:.2f}, p {pv:.2g}, {k} patients",
+        }))
+sc_df = pd.concat(rows)
+sc_df["panel"] = pd.Categorical(sc_df["panel"], sc_df["panel"].unique())
+# per-patient least-squares segments, over the range of the patient's values
+seg = []
+for (panel, pid), g in sc_df.groupby(["panel", "patient_id"], observed=True):
+    if g["value"].nunique() > 1:
+        b, a = np.polyfit(g["value"], g["PC1"], 1)
+        x0, x1 = g["value"].min(), g["value"].max()
+        seg.append({"panel": panel, "patient_id": pid, "x": x0, "xend": x1, "y": a + b * x0, "yend": a + b * x1})
+seg = pd.DataFrame(seg)
+seg["panel"] = pd.Categorical(seg["panel"], sc_df["panel"].cat.categories)
+
+
+def centred_scatter(df, seg, figure_size):
+    df, seg = df.copy(), seg.copy()
+    df["panel"] = df["panel"].cat.remove_unused_categories()
+    seg["panel"] = pd.Categorical(seg["panel"].astype(str), df["panel"].cat.categories)
+    return (gg.ggplot(df, gg.aes("value", "PC1"))
+            + gg.geom_segment(gg.aes(x="x", xend="xend", y="y", yend="yend", color="patient_id"), data=seg, size=0.8, show_legend=False)
+            + gg.geom_point(gg.aes(color="patient_id", fill="patient_id", shape="condition"), size=4, stroke=0)
+            + gg.facet_wrap("panel", ncol=2, scales="free")
+            + gg.scale_color_manual(values=patient_colors, breaks=list(patient_colors))
+            + gg.scale_fill_manual(values=patient_colors, breaks=list(patient_colors))
+            + gg.scale_shape_manual(values={"Inflamed": "o", "Non-inflamed": "^"})
+            + gg.labs(x="Clinical value, relative to the patient mean", y="PC1 (centred CLR PCA)",
+                      color="patient", fill="patient", shape="condition")
+            + gg.theme_bw() + my_theme
+            + gg.theme(figure_size=figure_size, strip_background=gg.element_blank(), strip_text=gg.element_text(size=12)))
+
+
+p = centred_scatter(sc_df, seg, (12, 18))
+p.save(f"{figdir}/clr_centred_pc1_vs_clinical.pdf", verbose=False)
+p
+```
+
+Immune compartment only, saved as `clr_centred_pc1_vs_clinical_immune.pdf`.
+
+```{python}
+#| fig-width: 12
+#| fig-height: 5.5
+imm = sc_df["panel"].str.startswith("Immune")
+p = centred_scatter(sc_df[imm], seg[seg["panel"].astype(str).str.startswith("Immune")], (12, 5.5))
+p.save(f"{figdir}/clr_centred_pc1_vs_clinical_immune.pdf", verbose=False)
+p
+```
+
+## PC1 vs Mayo and albumin, not centred
+
+The same scatter for the PCA of the CLR proportions without centring per patient (the PCAs of the figure panels: all 27 samples, `cell_type_2`, so PC1 has the same sign as there). Only the pre-colectomy biopsies with a clinical value are plotted, with the raw Mayo sub-score (jittered horizontally) and albumin. Panel titles give the Spearman rho and p across biopsies; biopsies of the same patient are not independent and the patient differences are included, so p is optimistic and the association may be between patients rather than within them. Coloured lines: least-squares fit within each patient, as above. Saved as `clr_pc1_vs_clinical.pdf`.
+
+```{python}
+#| fig-width: 12
+#| fig-height: 18
+rows = []
+for compartment in ["all cells"] + compartments:
+    scores, _, var_ratio = run_pca(clr_tables[("cell_type_2", compartment)])
+    for var, lab in [("Mayo", "Mayo (segment)"), ("albumin", "Albumin (g/L)")]:
+        x = clin.loc[biopsies, var].dropna().astype(float)
+        rho, pv = spearmanr(x, scores.loc[x.index, "PC1"])
+        rows.append(pd.DataFrame({
+            "value": x, "PC1": scores.loc[x.index, "PC1"],
+            "patient_id": samples.loc[x.index, "patient_id"], "condition": samples.loc[x.index, "condition"],
+            "panel": f"{compartment} PC1 ({100 * var_ratio[0]:.0f}%), {lab}:\nrho {rho:.2f}, p {pv:.2g}, n {len(x)}",
+        }))
+raw_df = pd.concat(rows)
+raw_df["panel"] = pd.Categorical(raw_df["panel"], raw_df["panel"].unique())
+seg = []
+for (panel, pid), g in raw_df.groupby(["panel", "patient_id"], observed=True):
+    if g["value"].nunique() > 1:
+        b, a = np.polyfit(g["value"], g["PC1"], 1)
+        x0, x1 = g["value"].min(), g["value"].max()
+        seg.append({"panel": panel, "patient_id": pid, "x": x0, "xend": x1, "y": a + b * x0, "yend": a + b * x1})
+seg = pd.DataFrame(seg)
+seg["panel"] = pd.Categorical(seg["panel"], raw_df["panel"].cat.categories)
+jit = np.where(raw_df["panel"].str.contains("Mayo"), np.random.default_rng(0).uniform(-0.08, 0.08, len(raw_df)), 0)
+raw_df["value_j"] = raw_df["value"] + jit
+p = (gg.ggplot(raw_df, gg.aes("value_j", "PC1"))
+     + gg.geom_segment(gg.aes(x="x", xend="xend", y="y", yend="yend", color="patient_id"), data=seg, size=0.8, show_legend=False)
+     + gg.geom_point(gg.aes(color="patient_id", fill="patient_id", shape="condition"), size=4, stroke=0)
+     + gg.facet_wrap("panel", ncol=2, scales="free")
+     + gg.scale_color_manual(values=patient_colors, breaks=list(patient_colors))
+     + gg.scale_fill_manual(values=patient_colors, breaks=list(patient_colors))
+     + gg.scale_shape_manual(values={"Inflamed": "o", "Non-inflamed": "^"})
+     + gg.labs(x="Clinical value", y="PC1 (CLR PCA)", color="patient", fill="patient", shape="condition")
+     + gg.theme_bw() + my_theme
+     + gg.theme(figure_size=(12, 18), strip_background=gg.element_blank(), strip_text=gg.element_text(size=12)))
+p.save(f"{figdir}/clr_pc1_vs_clinical.pdf", verbose=False)
+p
 ```
 
 # Save

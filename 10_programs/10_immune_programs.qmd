@@ -1,0 +1,339 @@
+---
+title: "Immune expression programs: albumin, Mayo and inflamed vs non-inflamed"
+author: "Martín Suárez Álvarez"
+date: today
+format:
+    html:
+        embed-resources: true
+        code-fold: true
+        theme: minty
+        toc: true
+jupyter: kkik_parse
+---
+
+# Pre
+
+::: {.callout-note}
+The `uv` python interpreter lives in `~/minstallation/.venvs/KKIK_parse/bin/python` (PyDESeq2 installed with `uv pip install pydeseq2`, not in `pyproject.toml`).
+
+Render from the project root after `7_merge`:
+
+```bash
+bash 10_programs/run_immune_programs.sh
+```
+:::
+
+Gene expression programs of the immune cell types (`cell_type_2`) that change **within patients** with serum albumin and with the endoscopic Mayo sub-score, and general differences between inflamed and non-inflamed biopsies (all patients pooled). Pseudobulk per biopsy and cell type, following the [decoupler pseudobulk tutorial](https://decoupler.scverse.org/en/latest/notebooks/scell/rna_psbk.html). Earlier versions (separate plasma cell and immune notebooks) are in `OLD/10_programs`.
+
+- **Cell types**: the immune `cell_type_2` types (B cells, T/ILC/NK, myeloid, IgA, IgG and IgM plasma cells; mast cells are too few). KS2208 (IgA deficiency, 8-62 IgA plasma cells per sample) is left out of PC_IgA.
+- **Samples**: pre-colectomy biopsies (colectomy specimens and post-colectomy stump samples excluded; all sigmoid). Pseudobulks with at least 20 cells and 1,000 counts.
+    - *Albumin and Mayo*: when a visit has both an inflamed and a non-inflamed biopsy (KS2102_T3, KS2110_T1), only the inflamed one is kept. Albumin and the Mayo sub-score belong to the visit and the segment, and albumin loss comes from the inflamed, permeable mucosa, so the non-inflamed biopsy of the same day shares the values without reflecting their source.
+    - *Inflamed vs non-inflamed*: all biopsies, all patients, no patient term: a general comparison of the two kinds of sample. Differences between patients are not removed, and biopsies of the same patient are not independent, so p-values are optimistic and an effect can come from the patients that happen to contribute the non-inflamed samples. The same-day pairs (KS2102_T3, KS2110_T1) are shown separately as the within-patient check.
+- **Genes**: expressed genes (`filter_by_expr`, `filter_by_prop`); immunoglobulin genes (IGH/IGK/IGL, JCHAIN) removed from all cell types except plasma cells, where they are mostly ambient plasma cell RNA.
+- **Tests**:
+    - PyDESeq2 with `~ patient_id + albumin` and `~ patient_id + Mayo` (patient as a fixed effect, so the effect is estimated from differences within patients) and `~ inflammation` (no patient term). Wald test, BH-adjusted.
+    - **Per-sample PROGENy** (main pathway test): pathway activities per pseudobulk, then a linear model `activity ~ patient + variable` per pathway for albumin and Mayo (patient fixed effect, the same as centring activity and variable on the patient mean but with the right degrees of freedom) and `activity ~ inflamed` for inflammation; BH over pathways within each cell type and variable. Each sample counts once.
+    - PROGENy on the DESeq2 Wald statistics (exploratory): treats genes as independent, so correlated target genes make small shifts look very significant; read only together with the per-sample test.
+
+```{python}
+import os
+import re
+import numpy as np
+import pandas as pd
+import scanpy as sc
+import decoupler as dc
+import matplotlib.colors as mcolors
+import matplotlib.pyplot as plt
+import plotnine as gg
+import statsmodels.formula.api as smf
+from mizani.bounds import squish
+from scipy import stats
+from pydeseq2.dds import DeseqDataSet, DefaultInference
+from pydeseq2.ds import DeseqStats
+import session_info
+
+plt.rcParams["font.sans-serif"] = "Nimbus sans"
+my_theme = gg.theme(
+    text=gg.element_text(family="Nimbus sans"),
+    panel_grid_major=gg.element_blank(),
+    panel_grid_minor=gg.element_blank(),
+    panel_border=gg.element_rect(color="black", fill="none", size=0.5 * 72.27 / 25.4),
+    panel_background=gg.element_blank(),
+    legend_text=gg.element_text(size=16),
+    legend_title=gg.element_text(size=16),
+    axis_title=gg.element_text(size=16),
+    axis_text=gg.element_text(size=16, color="black"),
+    axis_line=gg.element_blank(),
+    plot_title=gg.element_text(size=16),
+    strip_background=gg.element_blank(),
+    strip_text=gg.element_text(size=16),
+)
+tab10 = [mcolors.to_hex(c) for c in plt.cm.tab10.colors]
+cond_cols = {"inflamed": tab10[3], "non_inflamed": tab10[0]}
+step = "10_programs"
+resdir, figdir = f"{step}/outputs/files", f"{step}/outputs/figures"
+os.makedirs(resdir, exist_ok=True)
+os.makedirs(figdir, exist_ok=True)
+inference = DefaultInference(n_cpus=8)
+cell_types = ["B_cells", "T_ILC_NK", "Myeloid", "PC_IgA", "PC_IgG", "PC_IgM"]
+variables = ["albumin", "Mayo", "inflammation"]
+```
+
+# Data
+
+Clinical values from the cross-modality sample table: Mayo is the sub-score of the biopsied segment (sigmoid), albumin the value of the visit.
+
+```{python}
+clin = pd.read_csv("../../KKIK_crossmodalities/metadata/KKIK_samples_all_modalities.csv")
+clin = clin[clin["modality"] == "scRNAseq_PARSE"].copy()
+clin["sample"] = clin["sample_id"].replace({"KS2015_T3_1": "KS2015_T3"})  # Parse sample name
+clin = clin.set_index("sample")
+clin["Mayo"] = pd.to_numeric(clin["endo_desc_sigmoid"], errors="coerce")
+keep = clin.index[~clin["colectomy_specimen_master"] & ~clin["after_colectomy"]]
+assert (clin.loc[keep, "region"] == "sigmoid_colon").all()
+
+adata = sc.read_h5ad("7_merge/outputs/files/sc.h5ad")
+keep = keep.intersection(adata.obs["sample"].unique())
+# visits with an inflamed and a non-inflamed biopsy (same patient, same day): the non-inflamed one is left out of albumin and Mayo
+mixed = clin.loc[keep].groupby(["patient_id", "visit_date"])["inflammation"].transform("nunique") > 1
+paired_non_inflamed = keep[(mixed & (clin.loc[keep, "inflammation"] == "non_inflamed")).values]
+print("left out of albumin and Mayo:", paired_non_inflamed.tolist())
+
+adata = adata[adata.obs["sample"].isin(keep) & adata.obs["cell_type_2"].isin(cell_types)].copy()
+adata = adata[~((adata.obs["cell_type_2"] == "PC_IgA") & (adata.obs["patient_id"] == "KS2208"))].copy()
+adata.X = adata.layers["counts"].copy()
+adata.obs = adata.obs.join(clin[["Mayo", "albumin", "inflammation"]], on="sample")
+clin.loc[keep, ["patient_id", "inflammation", "Mayo", "albumin", "visit_date"]].sort_values(["patient_id", "visit_date"])
+```
+
+Cells per biopsy and cell type:
+
+```{python}
+adata.obs.groupby(["sample", "cell_type_2"], observed=True).size().unstack(fill_value=0)
+```
+
+# Pseudobulk and differential expression
+
+```{python}
+ig = re.compile(r"^(IG[HKL][VDJC]|IGH[AGMDE]\d?$|JCHAIN$)")
+pbs, results, design_n = {}, {}, []
+for ct in cell_types:
+    pb = dc.pp.pseudobulk(adata[adata.obs["cell_type_2"] == ct], sample_col="sample", groups_col=None, mode="sum")
+    dc.pp.filter_samples(pb, min_cells=20, min_counts=1000)
+    if not ct.startswith("PC_"):
+        pb = pb[:, [g for g in pb.var_names if not ig.match(g)]].copy()
+    dc.pp.filter_by_expr(pb, min_count=10, min_total_count=15, large_n=10, min_prop=0.7)
+    dc.pp.filter_by_prop(pb, min_prop=0.1, min_smpls=2)
+    pbs[ct] = pb
+    for var in variables:
+        sub = pb if var == "inflammation" else pb[~pb.obs_names.isin(paired_non_inflamed)]
+        sub = sub[sub.obs[var].notna()].copy()
+        if var != "inflammation":
+            sub = sub[sub.obs["patient_id"].map(sub.obs["patient_id"].value_counts()) > 1].copy()  # within-patient information
+        sub.obs["patient_id"] = sub.obs["patient_id"].astype(str)
+        n_non = int((sub.obs["inflammation"].astype(str) == "non_inflamed").sum())
+        design_n.append({"cell_type": ct, "variable": var, "samples": sub.n_obs, "patients": sub.obs["patient_id"].nunique(),
+                         "non-inflamed": n_non})
+        if sub.n_obs < 6 or (var == "inflammation" and min(n_non, sub.n_obs - n_non) < 3):
+            continue
+        if var == "inflammation":
+            sub.obs[var] = pd.Categorical(sub.obs[var].astype(str), ["non_inflamed", "inflamed"])
+            contrast = ["inflammation", "inflamed", "non_inflamed"]
+        else:
+            sub.obs[var] = sub.obs[var].astype(float)
+        dds = DeseqDataSet(adata=sub, design=f"~{var}" if var == "inflammation" else f"~patient_id + {var}", refit_cooks=True, inference=inference, quiet=True)
+        dds.deseq2()
+        if var != "inflammation":
+            contrast = (dds.obsm["design_matrix"].columns == var).astype(float)
+        st = DeseqStats(dds, contrast=contrast, inference=inference, quiet=True)
+        st.summary()
+        res = st.results_df.sort_values("pvalue")
+        res.to_csv(f"{resdir}/deseq2_{ct}_{var}.csv")
+        results[(ct, var)] = res
+design_n = pd.DataFrame(design_n)
+design_n["genes padj < 0.1"] = [int((results[(c, v)]["padj"] < 0.1).sum()) if (c, v) in results else np.nan
+                                for c, v in zip(design_n["cell_type"], design_n["variable"])]
+design_n.pivot(index="cell_type", columns="variable").reindex(cell_types)
+```
+
+Albumin and Mayo use patients with at least 2 samples; inflammation uses all samples. Tests with fewer than 6 samples (or fewer than 3 samples per condition) are skipped.
+
+Genes with padj < 0.1 (log2 fold change per g/L of albumin, per Mayo point, or inflamed vs non-inflamed):
+
+```{python}
+sig = pd.concat({k: r.loc[r["padj"] < 0.1, ["baseMean", "log2FoldChange", "stat", "padj"]] for k, r in results.items()},
+                names=["cell_type", "variable", "gene"])
+sig.round(3)
+```
+
+```{python}
+#| fig-width: 20
+#| fig-height: 11
+vol = pd.concat({k: r for k, r in results.items()}, names=["cell_type", "variable", "gene"]).reset_index()
+vol["significant"] = vol["padj"] < 0.1
+vol["mlog10p"] = -np.log10(vol["pvalue"])
+vol["cell_type"] = pd.Categorical(vol["cell_type"], cell_types)
+lab = vol[vol["significant"]].sort_values("pvalue").groupby(["cell_type", "variable"], observed=True).head(8)
+p = (gg.ggplot(vol, gg.aes("log2FoldChange", "mlog10p", color="significant"))
+     + gg.geom_point(size=1, alpha=0.6)
+     + gg.geom_text(gg.aes(label="gene"), data=lab, size=9, nudge_y=0.4, color="black")
+     + gg.scale_color_manual(values={False: "lightgrey", True: tab10[3]})
+     + gg.facet_grid("variable ~ cell_type", scales="free")
+     + gg.labs(x="log2 fold change (per unit; inflamed vs non-inflamed)", y="-log10 p", color="padj < 0.1")
+     + gg.theme_bw() + my_theme + gg.theme(figure_size=(20, 11)))
+p.save(f"{figdir}/volcano.pdf", verbose=False)
+p
+```
+
+# Inflamed vs non-inflamed: PCA
+
+PCA of the pseudobulks of all biopsies (log-normalised to 1e4 counts, no patient centring). If inflammation were a main source of variation, the samples would separate by condition along the first PCs. Lines join the same-day inflamed / non-inflamed pairs. Below the plot: Mann-Whitney test of PC1-PC3 between conditions.
+
+```{python}
+#| fig-width: 18
+#| fig-height: 10
+lognorm, pcs = {}, []
+for ct, pb in pbs.items():
+    x = pb.copy()
+    sc.pp.normalize_total(x, target_sum=1e4)
+    sc.pp.log1p(x)
+    lognorm[ct] = x
+    df = pd.DataFrame(x.X, index=x.obs_names, columns=x.var_names)
+    u, s, _ = np.linalg.svd(df.values - df.values.mean(0), full_matrices=False)
+    var_ratio = s**2 / (s**2).sum()
+    pcs.append(pd.DataFrame({"PC1": u[:, 0] * s[0], "PC2": u[:, 1] * s[1], "PC3": u[:, 2] * s[2], "cell_type": ct,
+                             "pc1_lab": f"{var_ratio[0]:.0%}", "pc2_lab": f"{var_ratio[1]:.0%}"}, index=df.index)
+               .join(clin[["patient_id", "inflammation", "visit_date"]]))
+pcs = pd.concat(pcs).reset_index(names="sample")
+pcs["cell_type"] = pd.Categorical(pcs["cell_type"], cell_types)
+pcs["panel"] = pcs["cell_type"].astype(str) + " (PC1 " + pcs["pc1_lab"] + ", PC2 " + pcs["pc2_lab"] + ")"
+pcs["panel"] = pd.Categorical(pcs["panel"], pcs.sort_values("cell_type")["panel"].unique())
+pcs["visit"] = pcs["patient_id"] + " " + pcs["visit_date"]
+pairs = pcs[pcs.groupby(["cell_type", "visit"], observed=True)["sample"].transform("size") > 1]
+p = (gg.ggplot(pcs, gg.aes("PC1", "PC2"))
+     + gg.geom_line(gg.aes(group="visit"), data=pairs, color="grey")
+     + gg.geom_point(gg.aes(color="inflammation", shape="patient_id"), size=4)
+     + gg.facet_wrap("~panel", scales="free", ncol=3)
+     + gg.scale_color_manual(values=cond_cols)
+     + gg.labs(color="", shape="Patient")
+     + gg.theme_bw() + my_theme + gg.theme(figure_size=(18, 10)))
+p.save(f"{figdir}/pca_inflammation.pdf", verbose=False)
+p
+```
+
+```{python}
+pd.DataFrame({ct: {pc: stats.mannwhitneyu(d.loc[d["inflammation"] == "inflamed", pc], d.loc[d["inflammation"] == "non_inflamed", pc]).pvalue
+                    for pc in ["PC1", "PC2", "PC3"]}
+              for ct, d in pcs.groupby("cell_type", observed=True)}).T.round(3)
+```
+
+# Per-sample PROGENy activities
+
+PROGENy activities (ULM, top 500 genes per pathway) per pseudobulk, tested with `activity ~ C(patient) + variable` for albumin and Mayo (ordinary least squares; patient as fixed effect) and `activity ~ inflamed` for inflammation. The statistic is the t value of the variable (per g/L, per Mayo point, inflamed vs non-inflamed). Same samples as the DESeq2 tests. BH over the 14 pathways within each cell type and variable; `*` BH p < 0.05, `.` BH p < 0.1.
+
+```{python}
+#| fig-width: 16
+#| fig-height: 10
+progeny = dc.op.progeny(organism="human", top=500)
+rows = []
+for ct, x in lognorm.items():
+    acts, _ = dc.mt.ulm(data=pd.DataFrame(x.X, index=x.obs_names, columns=x.var_names), net=progeny)
+    acts.join(x.obs[["patient_id", "albumin", "Mayo", "inflammation"]]).to_csv(f"{resdir}/progeny_per_sample_{ct}.csv")
+    for var in variables:
+        if (ct, var) not in results:
+            continue
+        d = acts.join(x.obs[["patient_id", var]].astype({var: str if var == "inflammation" else float}))
+        d = d.dropna(subset=[var])
+        if var != "inflammation":
+            d = d[~d.index.isin(paired_non_inflamed)]
+            d = d[d["patient_id"].map(d["patient_id"].value_counts()) > 1]
+        d["patient_id"] = d["patient_id"].astype(str)
+        term, covars = var, "C(patient_id) + "
+        if var == "inflammation":
+            d = d.assign(inflamed=(d["inflammation"] == "inflamed").astype(int))
+            term, covars = "inflamed", ""
+        for pw in acts.columns:
+            fit = smf.ols(f"Q('{pw}') ~ {covars}{term}", data=d).fit()
+            rows.append({"cell_type": ct, "variable": var, "pathway": pw, "n": len(d),
+                         "t": fit.tvalues[term], "p": fit.pvalues[term]})
+pw_lm = pd.DataFrame(rows)
+pw_lm["padj"] = pw_lm.groupby(["cell_type", "variable"])["p"].transform(stats.false_discovery_control)
+pw_lm.to_csv(f"{resdir}/progeny_per_sample_lm.csv", index=False)
+pw_lm["label"] = pw_lm["t"].round(1).astype(str) + np.select([pw_lm["padj"] < 0.05, pw_lm["padj"] < 0.1], ["*", "."], "")
+pw_lm["cell_type"] = pd.Categorical(pw_lm["cell_type"], cell_types[::-1])
+lim = min(pw_lm["t"].abs().max(), 6)
+p = (gg.ggplot(pw_lm, gg.aes("pathway", "cell_type", fill="t"))
+     + gg.geom_tile(color="white")
+     + gg.geom_text(gg.aes(label="label"), size=11)
+     + gg.facet_wrap("~variable", ncol=1)
+     + gg.scale_fill_gradient2(low=tab10[0], mid="white", high=tab10[3], limits=(-lim, lim), oob=squish)
+     + gg.labs(x="", y="", fill="t", title="Per-sample PROGENy (* BH p < 0.05, . < 0.1)")
+     + gg.theme_bw() + my_theme
+     + gg.theme(figure_size=(16, 10), axis_text_x=gg.element_text(rotation=90)))
+p.save(f"{figdir}/progeny_per_sample_lm.pdf", verbose=False)
+p
+```
+
+```{python}
+pw_lm.groupby(["cell_type", "variable"], observed=True)["n"].first().unstack()
+```
+
+## Same-day pairs
+
+Difference in pathway activity between the inflamed and the non-inflamed biopsy of the same visit (KS2102_T3, KS2110_T1): the cleanest comparison, with patient, day, treatment and albumin fixed.
+
+```{python}
+#| fig-width: 16
+#| fig-height: 6
+rows = []
+for ct, x in lognorm.items():
+    acts, _ = dc.mt.ulm(data=pd.DataFrame(x.X, index=x.obs_names, columns=x.var_names), net=progeny)
+    a = acts.join(clin[["patient_id", "visit_date", "inflammation"]])
+    for (pat, day), d in a.groupby(["patient_id", "visit_date"]):
+        if set(d["inflammation"]) == {"inflamed", "non_inflamed"}:
+            diff = d[d["inflammation"] == "inflamed"][acts.columns].mean() - d[d["inflammation"] == "non_inflamed"][acts.columns].mean()
+            rows += [{"cell_type": ct, "visit": f"{pat} {day}", "pathway": pw, "diff": v} for pw, v in diff.items()]
+pair_diff = pd.DataFrame(rows)
+pair_diff["cell_type"] = pd.Categorical(pair_diff["cell_type"], cell_types[::-1])
+p = (gg.ggplot(pair_diff, gg.aes("pathway", "cell_type", fill="diff"))
+     + gg.geom_tile(color="white")
+     + gg.geom_text(gg.aes(label="diff"), format_string="{:.1f}", size=10)
+     + gg.facet_wrap("~visit", ncol=2)
+     + gg.scale_fill_gradient2(low=tab10[0], mid="white", high=tab10[3])
+     + gg.labs(x="", y="", fill="Inflamed -\nnon-inflamed")
+     + gg.theme_bw() + my_theme
+     + gg.theme(figure_size=(16, 6), axis_text_x=gg.element_text(rotation=90)))
+p.save(f"{figdir}/progeny_same_day_pairs.pdf", verbose=False)
+p
+```
+
+# PROGENy on the DESeq2 statistics (exploratory)
+
+ULM of the Wald statistics of each test on the PROGENy weights. Genes are treated as independent observations, so the p-values are much smaller than the sample-level evidence supports; compare with the per-sample test above.
+
+```{python}
+#| fig-width: 14
+#| fig-height: 10
+stat_mat = pd.DataFrame({f"{c} ~ {v}": r["stat"] for (c, v), r in results.items()}).T.fillna(0)
+pw_acts, pw_padj = dc.mt.ulm(data=stat_mat, net=progeny)
+df = pw_acts.stack().rename("score").to_frame().join(pw_padj.stack().rename("padj")).reset_index()
+df.columns = ["test", "pathway", "score", "padj"]
+df.to_csv(f"{resdir}/progeny_deseq2_stat.csv", index=False)
+df["label"] = df["score"].round(1).astype(str) + np.where(df["padj"] < 0.05, "*", "")
+lim = df["score"].abs().max()
+p = (gg.ggplot(df, gg.aes("pathway", "test", fill="score"))
+     + gg.geom_tile(color="white")
+     + gg.geom_text(gg.aes(label="label"), size=10)
+     + gg.scale_fill_gradient2(low=tab10[0], mid="white", high=tab10[3], limits=(-lim, lim))
+     + gg.labs(x="", y="", fill="ULM score", title="PROGENy on DESeq2 statistics (* padj < 0.05)")
+     + gg.theme_bw() + my_theme
+     + gg.theme(figure_size=(14, 10), axis_text_x=gg.element_text(rotation=90)))
+p.save(f"{figdir}/progeny_deseq2_stat.pdf", verbose=False)
+p
+```
+
+# Session info
+
+```{python}
+session_info.show()
+```

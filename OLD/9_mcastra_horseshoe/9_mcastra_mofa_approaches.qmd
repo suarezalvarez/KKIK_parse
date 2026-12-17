@@ -1,0 +1,287 @@
+---
+title: "MOFA-FLEX (horseshoe, K = 10): inflammation and disease activity"
+author: "Martín Suárez Álvarez"
+date: today
+format:
+    html:
+        embed-resources: true
+        code-fold: true
+        theme: minty
+        toc: true
+jupyter: kkik_parse
+---
+
+# Pre
+
+::: {.callout-note}
+The `uv` python interpreter lives in `~/minstallation/.venvs/KKIK_parse/bin/python`
+
+Template for four approaches, rendered from the project root after `7_merge` by
+
+```bash
+bash 9_mcastra/run_mcastra_mofa_approaches.sh
+```
+
+which renders a copy of this file per approach (`9_mcastra_mofa_<name>.html`):
+
+| name | cells | views | centred per patient |
+|---|---|---|---|
+| `ct1` | all | `cell_type_1` | no |
+| `ct1_centred` | all | `cell_type_1` | yes |
+| `immune_ct2` | immune | `cell_type_2` | no |
+| `ct2` | all | `cell_type_2` | no |
+:::
+
+```{python}
+#| tags: [parameters]
+level = "cell_type_1"
+compartment = "all"
+centre = False
+name = "ct1"
+```
+
+Multicellular factor model: each biopsy is one observation and each cell type (`level`) is one view, holding the pseudobulk expression of that cell type in the biopsy. No composition view, no patient random effect. MOFA-FLEX with a horseshoe prior on the weights and K = 10 factors (one fit, seed 42). With 22 biopsies the horseshoe does not switch factors off reliably (see the immune K = 15 model), so a factor counts as active if it explains at least 5% of the variance of some view (about what any factor fits by chance with n = 22).
+
+**Centring per patient** (`centre = True`): after normalisation, each gene of each view is centred on the mean of the patient, so the model only sees changes within a patient. Patients with a single biopsy in a view are dropped from that view.
+
+Factors are tested against three sample covariates, with plain tests across biopsies (no patient term), BH over the 10 factors of each covariate:
+
+- **Inflammation**: inflamed vs non-inflamed biopsy (Mann-Whitney). All biopsies are kept, including the non-inflamed biopsy of visits that also have an inflamed one.
+- **Activity class**: *active* = Mayo sub-score of the segment ≥ 2 and albumin < 35 g/L; *quiet* = Mayo ≤ 1 and albumin ≥ 35 g/L; all other biopsies (including those without albumin) are *mixed* and left out of the test (Mann-Whitney, active vs quiet).
+- **Patient**: Kruskal-Wallis across patients, and η² (fraction of the variance of the factor scores explained by patient, one-way ANOVA). A high η² means the factor mostly separates patients. In the centred model patient means are 0 by construction, so η² is near 0.
+
+Biopsies of the same patient are not independent, so these p-values are optimistic, and inflammation and activity are partly confounded with patient (all non-inflamed biopsies but one come from the three responders). Only pre-colectomy biopsies are used.
+
+```{python}
+import warnings
+warnings.filterwarnings("ignore", category=FutureWarning)
+warnings.filterwarnings("ignore", category=UserWarning)
+warnings.filterwarnings("ignore", category=RuntimeWarning)
+warnings.filterwarnings("ignore", category=SyntaxWarning)
+
+import math
+import os
+import re
+import decoupler as dc
+import matplotlib.colors as mcolors
+import matplotlib.pyplot as plt
+import mc_astra as mca
+import mofaflex as mf
+import mudata as md
+import numpy as np
+import pandas as pd
+import plotnine as gg
+import scanpy as sc
+import session_info
+import torch
+from scipy import sparse, stats
+
+torch.set_num_threads(16)
+plt.rcParams["font.sans-serif"] = "Nimbus sans"
+my_theme = gg.theme(
+    text=gg.element_text(family="Nimbus sans"),
+    panel_grid_major=gg.element_blank(),
+    panel_grid_minor=gg.element_blank(),
+    panel_border=gg.element_rect(color="black", fill="none", size=0.5 * 72.27 / 25.4),
+    panel_background=gg.element_blank(),
+    legend_text=gg.element_text(size=16),
+    legend_title=gg.element_text(size=16),
+    axis_title=gg.element_text(size=16),
+    axis_text=gg.element_text(size=16, color="black"),
+    axis_line=gg.element_blank(),
+    plot_title=gg.element_text(size=16),
+    strip_background=gg.element_blank(),
+    strip_text=gg.element_text(size=16),
+)
+tab10 = [mcolors.to_hex(c) for c in plt.cm.tab10.colors]
+resdir, figdir = "9_mcastra/outputs/files", "9_mcastra/outputs/figures"
+os.makedirs(resdir, exist_ok=True)
+os.makedirs(figdir, exist_ok=True)
+k = 10
+print(f"{name}: level {level}, compartment {compartment}, centred per patient: {centre}")
+```
+
+# Data
+
+```{python}
+clin = pd.read_csv("../../KKIK_crossmodalities/metadata/KKIK_samples_all_modalities.csv")
+clin = clin[clin["modality"] == "scRNAseq_PARSE"].copy()
+clin["sample"] = clin["sample_id"].replace({"KS2015_T3_1": "KS2015_T3"})  # Parse sample name
+clin = clin.set_index("sample")
+clin["mayo_segment"] = pd.to_numeric(clin["endo_desc_sigmoid"], errors="coerce")  # all kept biopsies are sigmoid
+clin["activity"] = np.select(
+    [(clin["mayo_segment"] >= 2) & (clin["albumin"] < 35), (clin["mayo_segment"] <= 1) & (clin["albumin"] >= 35)],
+    ["active", "quiet"], "mixed")
+keep = clin.index[~clin["colectomy_specimen_master"] & ~clin["after_colectomy"]]
+
+adata = sc.read_h5ad("7_merge/outputs/files/sc.h5ad")
+cells = adata.obs["sample"].isin(keep)
+if compartment != "all":
+    cells &= adata.obs["cell_type_1"] == compartment
+adata = adata[cells].copy()
+samples = adata.obs["sample"].unique()
+print(adata.n_obs, "cells,", len(samples), "biopsies,", adata.obs["patient_id"].nunique(), "patients")
+clin.loc[samples, ["patient_id", "inflammation", "mayo_segment", "albumin", "activity"]].sort_values(["patient_id", "activity"])
+```
+
+```{python}
+pd.crosstab(clin.loc[samples, "activity"], clin.loc[samples, "inflammation"], margins=True)
+```
+
+# Views
+
+Raw counts (`counts` layer) summed per biopsy and `level`. View construction as in the [Get started (MOFA) tutorial](https://saezlab.github.io/mc-astra/notebooks/GetStarted_MOFA/) of mc-ASTRA: background genes of other cell types removed, pseudobulks with ≥ 20 cells, views in ≥ 40% of the biopsies, genes with ≥ 20 counts in ≥ 40% of the biopsies of a view, CPM, log and centring per gene, highly variable genes per view. Immunoglobulin genes (IGH/IGK/IGL, JCHAIN) are removed from all views except the plasma cells (PC_* and, at `cell_type_1` level, the Immune view, where they are mostly ambient plasma cell transcripts).
+
+```{python}
+pdata = dc.pp.pseudobulk(adata, sample_col="sample", groups_col=level, layer="counts")
+contaminants_dict = mca.up.get_contaminant_genes(pdata, view_group=level, min_count=10, min_total_count=20,
+                                                 large_n=10, min_prop=0.4, lfc_threshold=3, p_threshold=0.001)
+pdata.obs = pdata.obs.set_index("sample", drop=False)
+pdata.obs.index.name = None
+anndata_dict = mca.up.split_anndata_by_celltype(pdata=pdata, grouping=level)
+for ad_v in anndata_dict.values():
+    ad_v.var["total_counts"] = np.asarray(ad_v.X.sum(axis=0)).ravel()
+
+mca.up.filt.filter_anndata_by_ncells(anndata_dict, min_cells=20)
+min_samples = math.trunc(len(samples) * 0.4)
+mca.up.filt.filter_views_by_samples(anndata_dict, min_rows=min_samples)
+mca.up.filt.filter_genes_byexpr(anndata_dict, min_count=20, min_prop=0.4)
+mca.up.filt.filter_views_by_genes(anndata_dict, min_genes_per_view=100)
+mca.up.filt.filter_samples_by_coverage(anndata_dict, threshold=0, min_prop=0.90)
+mca.up.filt.filter_views_by_samples(anndata_dict, min_rows=min_samples)
+mca.up.utils.save_raw_counts(anndata_dict, layer_name="raw_counts")
+mca.up.norm_log(anndata_dict, target_sum=1e6, exclude_highly_expressed=False, max_value=None, center=True)
+mca.up.filter_hvgs(anndata_dict, groupby=None, ngroups_cut=None)
+
+ig_genes = [g for g in pdata.var_names if re.match(r"^(IG[HKL][VJ]|IG[KL]C|IGH[AGME]\d?$|IGHD$|JCHAIN$)", g)]
+for view in [v for v in contaminants_dict if not (v.startswith("PC_") or v == "Immune")]:
+    contaminants_dict[view] = list(set(contaminants_dict[view]) | set(ig_genes))
+contaminants_dict = {ct: genes for ct, genes in contaminants_dict.items() if ct in anndata_dict}
+mca.up.filter_genes_by_celltype(anndata_dict, contaminants_dict)
+```
+
+```{python}
+if centre:  # centre each gene on the patient mean; drop patients with one biopsy in the view
+    for v in list(anndata_dict):
+        a = anndata_dict[v]
+        pid = clin.loc[a.obs_names, "patient_id"].values
+        multi = pd.Series(pid).map(pd.Series(pid).value_counts()).values > 1
+        a = a[multi].copy()
+        X = a.X.toarray() if sparse.issparse(a.X) else np.asarray(a.X)
+        a.X = X - pd.DataFrame(X).groupby(pid[multi]).transform("mean").values
+        anndata_dict[v] = a
+    mca.up.filt.filter_views_by_samples(anndata_dict, min_rows=min_samples)
+mca.up.filter_smpls_by_nview(anndata_dict, min_views=2)
+views = pd.DataFrame({v: {"biopsies": a.n_obs, "genes": a.n_vars} for v, a in anndata_dict.items()}).T
+views
+```
+
+# Model
+
+```{python}
+mca.up.utils.append_view_to_var(anndata_dict)
+mdata = md.MuData(anndata_dict)
+model = mf.terms.MofaFlex(n_factors=k, weight_prior="Horseshoe", init_factors="pca")
+model.fit(mdata, seed=42, save_path=False, lr=0.01, early_stopper_patience=1000, likelihoods="Normal")
+r2 = model.get_r2("term", ordered=False).rename(columns={"component": "factor"})
+r2["R2"] *= 100
+scores = pd.concat(model.get_factors().values())
+factors = [f"Factor {i + 1}" for i in range(k)]
+active = r2.groupby("factor")["R2"].max().reindex(factors)
+r2.to_csv(f"{resdir}/{name}_r2.csv", index=False)
+scores.to_csv(f"{resdir}/{name}_scores.csv")
+weights = {v: (w if str(w.columns[0]).startswith("Factor") else w.T) for v, w in model.get_weights().items()}  # genes x factors
+pd.concat(weights, names=["view", "gene"]).rename(index=lambda g: g.split(":", 1)[-1], level="gene").to_csv(f"{resdir}/{name}_weights.csv")
+print("Active factors (R² ≥ 5% in a view):", int((active >= 5).sum()), "of", k)
+r2.groupby("view")["R2"].sum().round(1).rename("total R² (%)").to_frame()
+```
+
+# Covariates
+
+```{python}
+d = scores.join(clin[["patient_id", "inflammation", "activity"]])
+rows = []
+for fac in factors:
+    x = d[fac]
+    infl = stats.mannwhitneyu(x[d["inflammation"] == "inflamed"], x[d["inflammation"] == "non_inflamed"])
+    act = stats.mannwhitneyu(x[d["activity"] == "active"], x[d["activity"] == "quiet"])
+    groups = [g.values for _, g in x.groupby(d["patient_id"])]
+    kw = stats.kruskal(*groups)
+    eta2 = x.groupby(d["patient_id"]).transform("mean").sub(x.mean()).pow(2).sum() / x.sub(x.mean()).pow(2).sum()
+    rows += [
+        {"factor": fac, "covariate": "Inflamed vs non-inflamed", "p": infl.pvalue,
+         "effect": x[d["inflammation"] == "inflamed"].median() - x[d["inflammation"] == "non_inflamed"].median()},
+        {"factor": fac, "covariate": "Active vs quiet", "p": act.pvalue,
+         "effect": x[d["activity"] == "active"].median() - x[d["activity"] == "quiet"].median()},
+        {"factor": fac, "covariate": "Patient", "p": kw.pvalue, "effect": eta2},
+    ]
+assoc = pd.DataFrame(rows)
+assoc["padj"] = assoc.groupby("covariate")["p"].transform(stats.false_discovery_control)
+assoc.to_csv(f"{resdir}/{name}_assoc.csv", index=False)
+n = d.groupby("inflammation").size().to_dict() | d.groupby("activity").size().to_dict()
+print("biopsies in the model:", len(d), n)
+tab = assoc.pivot(index="factor", columns="covariate", values=["effect", "padj"]).reindex(factors)
+tab.columns = [f"{c} {m}" for m, c in tab.columns]
+tab.join(active.round(1).rename("max R² (%)")).round(3)
+```
+
+`effect`: difference in median factor score (inflamed − non-inflamed; active − quiet), and η² for patient. The sign of a factor is arbitrary.
+
+R² of each factor in each view (top) and the tests (bottom: −log10 BH p; the number is the effect, `*` BH p < 0.05, `.` BH p < 0.1).
+
+```{python}
+r_mat = r2.pivot(index="view", columns="factor", values="R2").reindex(columns=factors)
+covs = ["Patient", "Active vs quiet", "Inflamed vs non-inflamed"]
+p_mat = assoc.pivot(index="covariate", columns="factor", values="padj").reindex(index=covs, columns=factors)
+e_mat = assoc.pivot(index="covariate", columns="factor", values="effect").reindex(index=covs, columns=factors)
+fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(1.6 + 0.75 * k, 1.2 + 0.4 * (len(r_mat) + len(covs))),
+                               gridspec_kw={"height_ratios": [len(r_mat), len(covs)], "hspace": 0.08})
+for ax, mat, vmax, lab in [(ax1, r_mat, r_mat.values.max(), "R² (%)"), (ax2, -np.log10(p_mat), 3, "−log10 BH p")]:
+    im = ax.imshow(mat.values, cmap="magma_r", vmin=0, vmax=vmax, aspect="auto")
+    ax.set_yticks(range(len(mat)), mat.index)
+    fig.colorbar(im, ax=ax, label=lab, fraction=0.03, pad=0.02)
+for (i, j), v in np.ndenumerate(r_mat.values):
+    ax1.text(j, i, f"{v:.0f}", ha="center", va="center", fontsize=10, color="white" if v > r_mat.values.max() * 0.6 else "black")
+for (i, j), v in np.ndenumerate(e_mat.values):
+    padj = p_mat.values[i, j]
+    star = "*" if padj < 0.05 else "." if padj < 0.1 else ""
+    ax2.text(j, i, f"{v:.2f}{star}", ha="center", va="center", fontsize=10, color="white" if -np.log10(padj) > 1.8 else "black")
+ax1.set_xticks([])
+ax2.set_xticks(range(k), factors, rotation=45, ha="right")
+ax1.set_title(f"{name}: {level}, {compartment}, centred: {centre}")
+plt.savefig(f"{figdir}/{name}_r2_tests.pdf", bbox_inches="tight")
+plt.show()
+```
+
+## Factor scores of the most associated factors
+
+For each covariate, the factor with the smallest p. Points coloured by patient; inflamed circles, non-inflamed triangles.
+
+```{python}
+#| fig-width: 16
+#| fig-height: 6
+pat_cols = dict(zip(sorted(clin["patient_id"].unique()), [c for i, c in enumerate(tab10) if i not in (0, 3)]))
+infl_shapes = {"inflamed": "o", "non_inflamed": "^"}
+best = assoc.loc[assoc.groupby("covariate")["p"].idxmin()]
+long = []
+for row in best.itertuples():
+    col = {"Inflamed vs non-inflamed": "inflammation", "Active vs quiet": "activity", "Patient": "patient_id"}[row.covariate]
+    long.append(d.assign(score=d[row.factor], group=d[col].astype(str),
+                         panel=f"{row.covariate}\n{row.factor} (BH p {row.padj:.2g})"))
+long = pd.concat(long)
+p = (gg.ggplot(long, gg.aes("group", "score"))
+     + gg.geom_boxplot(outlier_shape="", width=0.5)
+     + gg.geom_jitter(gg.aes(color="patient_id", shape="inflammation"), width=0.15, height=0, size=3)
+     + gg.facet_wrap("panel", scales="free")
+     + gg.scale_color_manual(values=pat_cols) + gg.scale_shape_manual(values=infl_shapes)
+     + gg.labs(x="", y="Factor score", color="Patient", shape="")
+     + gg.theme_bw() + my_theme + gg.theme(figure_size=(16, 6), axis_text_x=gg.element_text(rotation=45, ha="right")))
+p.save(f"{figdir}/{name}_best_factors.pdf", verbose=False)
+p
+```
+
+# Session info
+
+```{python}
+session_info.show()
+```

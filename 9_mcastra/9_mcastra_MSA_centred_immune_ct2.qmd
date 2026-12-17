@@ -1,0 +1,585 @@
+---
+title: "MOFA-FLEX manual exploration (horseshoe, K = 10), immune cell_type_2 views, views and clinical values centred per patient"
+author: "Martín Suárez Álvarez"
+date: today
+format:
+    html:
+        embed-resources: true
+        code-fold: true
+        theme: minty
+        toc: true
+jupyter: kkik_parse
+---
+
+```{python}
+import warnings
+
+warnings.filterwarnings("ignore", category=FutureWarning)
+warnings.filterwarnings("ignore", category=UserWarning)
+warnings.filterwarnings("ignore", category=RuntimeWarning)
+warnings.filterwarnings("ignore", category=SyntaxWarning)
+
+import math
+import os
+import re
+import decoupler as dc
+import matplotlib.colors as mcolors
+import matplotlib.pyplot as plt
+import mc_astra as mca
+import mofaflex as mf
+import mudata as md
+import numpy as np
+import pandas as pd
+import plotnine as gg
+import scanpy as sc
+import session_info
+import torch
+from scipy import sparse, stats
+
+torch.set_num_threads(16)
+plt.rcParams["font.sans-serif"] = "Nimbus sans"
+my_theme = gg.theme(
+    text=gg.element_text(family="Nimbus sans"),
+    panel_grid_major=gg.element_blank(),
+    panel_grid_minor=gg.element_blank(),
+    panel_border=gg.element_rect(color="black", fill="none", size=0.5 * 72.27 / 25.4),
+    panel_background=gg.element_blank(),
+    legend_text=gg.element_text(size=16),
+    legend_title=gg.element_text(size=16),
+    axis_title=gg.element_text(size=16),
+    axis_text=gg.element_text(size=16, color="black"),
+    axis_line=gg.element_blank(),
+    plot_title=gg.element_text(size=16),
+    strip_background=gg.element_blank(),
+    strip_text=gg.element_text(size=16),
+)
+tab10 = [mcolors.to_hex(c) for c in plt.cm.tab10.colors]
+resdir, figdir = "9_mcastra/outputs/files", "9_mcastra/outputs/figures"
+os.makedirs(resdir, exist_ok=True)
+os.makedirs(figdir, exist_ok=True)
+k = 10
+```
+
+
+# Read data
+```{python}
+adata = sc.read_h5ad("7_merge/outputs/files/sc.h5ad")
+# pre-colectomy biopsies only: drop the colectomy specimens and the post-colectomy stump samples
+meta = pd.read_csv("../../KKIK_crossmodalities/metadata/KKIK_samples_all_modalities.csv")
+meta = meta[meta["modality"] == "scRNAseq_PARSE"].copy()
+meta["sample"] = meta["sample_id"].replace({"KS2015_T3_1": "KS2015_T3"})  # Parse sample name
+colectomy = meta.loc[meta["colectomy_specimen_master"] | meta["after_colectomy"], "sample"]
+adata = adata[~adata.obs["sample"].isin(colectomy)].copy()
+adata.obs["sample"] = adata.obs["sample"].astype(str).astype("category")
+print("removed:", sorted(colectomy), "| kept:", adata.obs["sample"].nunique(), "samples")
+# immune compartment only; views are its cell_type_2 populations
+adata = adata[adata.obs["cell_type_1"] == "Immune"].copy()
+print("immune cells:", adata.n_obs, "|", adata.obs["cell_type_2"].value_counts().to_dict())
+sc.pl.embedding(
+    adata,
+    basis="umap_harmony",
+    color=["cell_type_1", "cell_type_2", "condition", "patient_id"],
+)
+```
+
+# Build multicellular views fromn pseudobulked samples
+
+
+```{python}
+# We extract the metadata based on our column that is the reference
+# Filter adata to only include ileum
+# Process adata_raw
+metadata = mca.up.extract_metadata_from_obs(obs=adata.obs, groupby="sample", sort=False)
+
+pdata_ct2 = dc.pp.pseudobulk(
+    adata, sample_col="sample", groups_col="cell_type_2", layer="counts"
+)
+```
+
+
+## Filter out contaminants
+
+```{python}
+contaminants_dict = mca.up.get_contaminant_genes(
+    pdata_ct2,
+    view_group="cell_type_2",
+    min_count=10,
+    min_total_count=20,
+    large_n=10,
+    min_prop=0.4,
+    lfc_threshold=3,
+    p_threshold=0.001,
+)
+
+[print(i, ": ", j[0:5], len(j)) for i, j in contaminants_dict.items()]
+```
+
+
+```{python}
+pdata_ct2.obs = pdata_ct2.obs.set_index("sample", drop=False)
+pdata_ct2.obs.index.name = None
+
+# Make list of adatas per pseudobulk cell type
+anndata_dict = mca.up.split_anndata_by_celltype(pdata=pdata_ct2, grouping="cell_type_2")
+
+# Adding gene expression total counts - TODO add to upstream as a function
+for _cell_type, adata_raw in anndata_dict.items():
+    # Sum across observations (rows) for each gene (column)
+    if hasattr(adata_raw.X, "toarray"):
+        # Sparse matrix case
+        total_counts = adata_raw.X.sum(axis=0).A1  # returns 1D array
+    else:
+        total_counts = adata_raw.X.sum(axis=0)  # numpy array
+
+    # Add to .var
+    adata_raw.var["total_counts"] = total_counts
+```
+
+# Filter views
+
+## By ncells
+
+
+```{python}
+# Making filters
+mca.up.filt.filter_anndata_by_ncells(anndata_dict, min_cells=20)
+```
+
+## By samples
+
+```{python}
+n_samples = len(metadata.index)
+min_samples = math.trunc(n_samples * 0.4)
+mca.pl.plot_view_samples(anndata_dict, min_samples=min_samples)
+mca.up.filt.filter_views_by_samples(anndata_dict, min_rows=min_samples)
+```
+
+## Filter genes
+
+```{python}
+for view in anndata_dict.keys():
+    dc.pl.filter_by_expr(
+        anndata_dict[view],
+        min_count=20,
+        min_total_count=20,
+        large_n=0,
+        min_prop=0.4,
+    )
+```
+
+## Final preprocessing
+
+```{python}
+mca.up.filt.filter_genes_byexpr(anndata_dict, min_count=20, min_prop=0.4)
+mca.up.filt.filter_views_by_genes(anndata_dict, min_genes_per_view=100)
+mca.up.filt.filter_samples_by_coverage(anndata_dict, threshold=0, min_prop=0.90)
+mca.up.filt.filter_views_by_samples(anndata_dict, min_rows=min_samples)
+mca.up.utils.save_raw_counts(anndata_dict, layer_name="raw_counts")
+mca.up.norm_log(
+    anndata_dict,
+    target_sum=1e6,
+    exclude_highly_expressed=False,
+    max_value=None,
+    center=True,
+)
+mca.up.filter_hvgs(anndata_dict, groupby=None, ngroups_cut=None)
+mca.up.filter_smpls_by_nview(anndata_dict, min_views=2)
+```
+
+known contaminants:
+
+```{python}
+ig_genes = [
+    g
+    for g in pdata_ct2.var_names
+    if re.match(r"^(IG[HKL][VJ]|IG[KL]C|IGH[AGME]\d?$|IGHD$|JCHAIN$)", g)
+]
+for view in [
+    v for v in contaminants_dict if not (v.startswith("PC_") or v == "Immune")
+]:
+    contaminants_dict[view] = list(set(contaminants_dict[view]) | set(ig_genes))
+contaminants_dict = {
+    ct: genes for ct, genes in contaminants_dict.items() if ct in anndata_dict
+}
+mca.up.filter_genes_by_celltype(anndata_dict, contaminants_dict)
+```
+
+# Centre the views per patient
+
+Every gene of every view is centred on the mean of the patient (over the patient's samples in that view), so the model only sees changes within patients. Samples of patients with a single sample in a view are dropped from that view (centring would set them to 0).
+
+```{python}
+pid = adata.obs.drop_duplicates("sample").set_index("sample")["patient_id"].astype(str)
+for view in list(anndata_dict):
+    a = anndata_dict[view]
+    p = pid.reindex(a.obs_names)
+    keep = (p.map(p.value_counts()) > 1).values
+    a, p = a[keep].copy(), p[keep]
+    X = a.X.toarray() if sparse.issparse(a.X) else np.asarray(a.X)
+    a.X = X - pd.DataFrame(X).groupby(p.values).transform("mean").values
+    anndata_dict[view] = a
+    print(f"{view}: {a.n_obs} samples, {p.nunique()} patients")
+```
+
+# Fit the model
+
+
+```{python}
+# This is necessary before any model fit! Only once: re-running it prefixes the gene
+# names again ("Immune:Immune:GENE") and the fit fails with "No objects to concatenate"
+if not all(a.var_names[0].startswith(f"{v}:") for v, a in anndata_dict.items()):
+    mca.up.utils.append_view_to_var(anndata_dict)
+
+mdata = md.MuData(anndata_dict)
+
+# Fitting model
+model = mf.terms.MofaFlex(n_factors=10, weight_prior="Horseshoe", init_factors="pca")
+model.fit(
+    mdata,
+    seed=42,
+    save_path=False,
+    lr=0.01,
+    early_stopper_patience=1000,
+    likelihoods="Normal",
+)
+```
+
+# Explore model
+
+## Convert to adata
+
+```{python}
+amodel = mca.down.model_to_anndata(
+    anndata_dict=anndata_dict,
+    metadata=metadata,
+    model=model,
+)
+```
+
+## Variance explained per view
+
+R² (%) of each factor in each view (`model.get_r2()`). Saved as `9_mcastra/outputs/figures/immune_ct2_centred_r2.pdf` and `9_mcastra/outputs/files/immune_ct2_centred_r2.csv`.
+
+```{python}
+r2 = model.get_r2()
+r2["factor"] = r2["component"].astype(str).str.replace(" ", "")
+r2["R2"] *= 100
+r2.to_csv(f"{resdir}/immune_ct2_centred_r2.csv", index=False)
+factors = [f"Factor{i + 1}" for i in range(k)]
+r_mat = r2.pivot_table(index="view", columns="factor", values="R2").reindex(columns=factors)
+fig, ax = plt.subplots(figsize=(1.6 + 0.75 * k, 1.2 + 0.45 * len(r_mat)))
+im = ax.imshow(r_mat.values, cmap="magma_r", vmin=0, vmax=r_mat.values.max(), aspect="auto")
+for (i, j), v in np.ndenumerate(r_mat.values):
+    ax.text(j, i, f"{v:.0f}", ha="center", va="center", fontsize=10,
+            color="white" if v > r_mat.values.max() * 0.6 else "black")
+ax.set_yticks(range(len(r_mat)), r_mat.index)
+ax.set_xticks(range(k), factors, rotation=45, ha="right")
+fig.colorbar(im, ax=ax, label="R² (%)", fraction=0.03, pad=0.02)
+plt.savefig(f"{figdir}/immune_ct2_centred_r2.pdf", bbox_inches="tight")
+plt.show()
+r_mat.sum(axis=1).round(1).rename("total R² (%)").to_frame()
+```
+
+Append the clinical metadata of the cross-modality table (Parse samples) to `amodel.obs`; columns already in `amodel.obs` are kept as they are.
+
+```{python}
+clin = pd.read_csv(
+    "../../KKIK_crossmodalities/metadata/KKIK_samples_all_modalities.csv"
+)
+clin = clin[clin["modality"] == "scRNAseq_PARSE"].copy()
+clin["sample"] = clin["sample_id"].replace(
+    {"KS2015_T3_1": "KS2015_T3"}
+)  # Parse sample name
+clin = clin.set_index("sample")
+amodel.obs = amodel.obs.join(
+    clin.drop(columns=clin.columns.intersection(amodel.obs.columns))
+)
+amodel.obs.head()
+```
+
+Centre the clinical values (albumin, overall Mayo `mayo_endoscopic_score`, sigmoid Mayo sub-score `endo_desc_sigmoid`) on the patient mean, as the views (patients with a single value get NaN). The centred values replace the original columns, so the tests below are within patients; the original values are kept as `<column>_uncentred`. Categorical variables (`condition`, `on_iv_betapred_at_collection`) are left as they are.
+
+```{python}
+for v in ["albumin", "mayo_endoscopic_score", "endo_desc_sigmoid"]:
+    x = pd.to_numeric(amodel.obs[v], errors="coerce")
+    g = x.groupby(amodel.obs["patient_id"].astype(str))
+    amodel.obs[f"{v}_uncentred"] = x
+    amodel.obs[v] = (x - g.transform("mean")).where(g.transform("count") > 1)
+amodel.obs[["patient_id", "albumin", "albumin_uncentred", "mayo_endoscopic_score", "mayo_endoscopic_score_uncentred", "endo_desc_sigmoid", "endo_desc_sigmoid_uncentred"]]
+```
+
+**Activity class** of each biopsy, from the uncentred sigmoid Mayo sub-score and albumin (as in `OLD/9_mcastra_horseshoe`): **active** = Mayo ≥ 2 and albumin < 35 g/L, **quiet** = Mayo ≤ 1 and albumin ≥ 35 g/L, **mixed** = the rest. It is tested like the other categorical variables (one-way ANOVA of the factor scores). The scores are centred per patient, so the test compares deviations from the patient mean: it only has information when a patient has biopsies in different classes (table below).
+
+```{python}
+amodel.obs["activity"] = pd.Categorical(np.select(
+    [(amodel.obs["endo_desc_sigmoid_uncentred"] >= 2) & (amodel.obs["albumin_uncentred"] < 35),
+     (amodel.obs["endo_desc_sigmoid_uncentred"] <= 1) & (amodel.obs["albumin_uncentred"] >= 35)],
+    ["active", "quiet"], "mixed"), ["active", "mixed", "quiet"])
+act_cols = {"active": tab10[1], "mixed": tab10[7], "quiet": tab10[2]}
+pd.crosstab(amodel.obs["patient_id"], amodel.obs["activity"])
+```
+
+```{python}
+d = amodel.obs[["endo_desc_sigmoid_uncentred", "albumin_uncentred", "activity", "condition"]].dropna(subset=["albumin_uncentred"])
+p = (gg.ggplot(d, gg.aes("albumin_uncentred", "endo_desc_sigmoid_uncentred", color="activity", shape="condition"))
+     + gg.geom_vline(xintercept=35, linetype="dashed", color="grey")
+     + gg.geom_hline(yintercept=1.5, linetype="dashed", color="grey")
+     + gg.geom_jitter(width=0, height=0.12, size=4)
+     + gg.scale_color_manual(values=act_cols)
+     + gg.labs(x="albumin (g/L)", y="Mayo sub-score (sigmoid)", color="activity", shape="")
+     + gg.theme_bw() + my_theme + gg.theme(figure_size=(8, 6)))
+p.save(f"{figdir}/immune_ct2_centred_activity_classes.pdf", verbose=False)
+p
+```
+
+## Get associations
+
+
+```{python}
+all_assocs = mca.down.get_pval_matrix(
+    amodel,
+    ["condition", "albumin", "endo_desc_sigmoid", "on_iv_betapred_at_collection", "activity"],
+)
+mca.pl.plot_pval_tiles(
+    all_assocs, title="MOFA 5 factors - P-value matrix", star_threshold=0.05
+)
+plt.show()
+```
+
+## Factor loadings
+
+
+```{python}
+# Characterizing Factor Loadings
+# First we need to make the gene loadings a pandas DataFrame with named columns and indexes
+
+# Wrap as DataFrame for readability - This could be a function - users will forget to do this
+gene_loadings = pd.DataFrame(
+    amodel.varm["gene_loadings"], columns=amodel.uns["gene_loadings_columns"]
+)
+gene_loadings.index = amodel.var.index.to_list()
+
+# Make a dictionary of gene expression data
+gene_loadings = mca.down.split_by_view(gene_loadings)
+```
+
+
+```{python}
+# Now you can run decoupler for each matrix of gene loadings
+progeny = dc.op.progeny(organism="human", top=500)
+mcp_pws = mca.down.run_ulm_per_view(view_dict=gene_loadings, net=progeny)
+```
+
+
+```{python}
+mca.pl.plot_mcell_funcomics(
+    result_dict=mcp_pws,
+    result_key="pw_acts",
+    pval_key="pw_padj",
+    p_threshold=0.05,
+    top_n=5,
+    cmap="coolwarm",
+    figsize=(14, 3),
+    ytick_rotation=0,
+    use_var=True,
+    share_color_scale=True,
+    center=0.0,
+)
+```
+
+
+
+# Per gene, progeny
+```{python}
+# Get top 10 genes by weight per source
+tnfa = progeny[progeny["source"].isin(["JAK-STAT", "NFkB"])]
+tnfa = tnfa[tnfa["weight"] > 0]
+# Make it absolute and get top 20
+tnfa["weight"] = tnfa["weight"].abs()
+
+top_genes = (
+    tnfa.groupby("source", group_keys=False)
+    .apply(lambda x: x.nlargest(35, "weight"))
+    .reset_index(drop=True)
+)
+
+top_genes_list = top_genes["target"].tolist()
+
+
+# Keep only genes present in pathway_membership index
+mca.pl.plot_features_per_view(
+    df_dict=gene_loadings, features=top_genes_list, cmap="RdBu_r", figsize=(8, 3)
+)
+```
+# Factors associated with the clinical parameters (p < 0.1)
+
+Every factor is tested against each clinical variable with `mca.down.get_associations` (Pearson for albumin and the sigmoid Mayo sub-score, both centred per patient; one-way ANOVA for condition, IV Betapred and the activity class). The tile plot above shows BH-adjusted p; here the selection uses the **unadjusted p < 0.1**, so it is exploratory.
+
+These tests treat the samples as independent. With values centred per patient that overstates the evidence, because centring uses one degree of freedom per patient. For the continuous variables the table therefore also gives the repeated-measures correlation (`rmcorr_r`, `rmcorr_p`): the Pearson correlation of score and clinical value both centred per patient (patients with ≥ 2 values), tested with df = n − patients − 1.
+
+For each selected factor:
+
+- the score against each associated variable (continuous: one point per sample, coloured by patient, with a least-squares line per patient; categorical: box plot);
+- the genes with the largest positive and negative weights in every view (top 15 each way): positive genes are higher in samples with high scores;
+- PROGENy pathway activities of the factor weights per view (ULM, as above); `*` marks padj < 0.05;
+- for the pathways with padj < 0.05 in any view, what the ULM activity is computed from: the factor weight of every gene of the view against its PROGENy weight (0 for genes that are not targets of the pathway, in grey, jittered). The activity is the t of the slope of this regression (black line). Red: PROGENy targets present in the view; labelled: the targets that contribute most to the slope in either direction (centred factor weight × PROGENy weight). Saved as `immune_ct2_centred_<factor>_progeny_ulm.pdf`.
+
+Tables saved in `9_mcastra/outputs/files/immune_ct2_centred_<factor>_{weights,progeny}.csv`, figures in `9_mcastra/outputs/figures/immune_ct2_centred_<factor>_*.pdf`.
+
+```{python}
+covars = ["condition", "albumin", "endo_desc_sigmoid", "on_iv_betapred_at_collection", "activity"]
+continuous = ["albumin", "endo_desc_sigmoid"]
+scores = amodel.to_df()
+pid_m = amodel.obs["patient_id"].astype(str)
+
+
+def rmcorr(f, v):
+    d = pd.DataFrame({"y": scores[f], "x": pd.to_numeric(amodel.obs[v], errors="coerce"), "p": pid_m}).dropna()
+    d = d[d["p"].map(d["p"].value_counts()) > 1]
+    xc = d["x"] - d.groupby("p")["x"].transform("mean")
+    yc = d["y"] - d.groupby("p")["y"].transform("mean")
+    r, dfree = np.corrcoef(xc, yc)[0, 1], len(d) - d["p"].nunique() - 1
+    return r, 2 * stats.t.sf(abs(r) * np.sqrt(dfree / (1 - r**2)), dfree)
+
+
+assoc = []
+for v in covars:
+    a = mca.down.get_associations(amodel, test_variable=v).assign(variable=v)
+    if v in continuous:
+        a[["rmcorr_r", "rmcorr_p"]] = [rmcorr(f, v) for f in a["feature"]]
+    assoc.append(a)
+assoc = pd.concat(assoc).rename(columns={"feature": "factor"})
+assoc.to_csv(f"{resdir}/immune_ct2_centred_factor_associations.csv", index=False)
+selected = assoc[assoc["p_value"] < 0.1].sort_values("p_value")
+sel_factors = list(dict.fromkeys(selected["factor"]))
+print("Factors with p < 0.1:", sel_factors)
+selected.round(4)
+```
+
+```{python}
+#| output: asis
+patients_m = sorted(pid_m.unique())
+pat_cols_m = dict(zip(patients_m, [c for i, c in enumerate(tab10) if i not in (0, 3)]))
+
+
+def score_plot(f, v):
+    d = pd.DataFrame({"score": scores[f], "value": amodel.obs[v], "patient_id": pid_m}).dropna()
+    st = selected[(selected["factor"] == f) & (selected["variable"] == v)].iloc[0]
+    title = f"{f} vs {v}: p {st['p_value']:.2g}" + (f", rmcorr r {st['rmcorr_r']:.2f}, p {st['rmcorr_p']:.2g}" if v in continuous else "")
+    if v in continuous:
+        d["value"] = d["value"].astype(float)
+        seg = []
+        for p, g in d.groupby("patient_id"):
+            if g["value"].nunique() > 1:
+                b, a = np.polyfit(g["value"], g["score"], 1)
+                x0, x1 = g["value"].min(), g["value"].max()
+                seg.append({"patient_id": p, "x": x0, "xend": x1, "y": a + b * x0, "yend": a + b * x1})
+        p = (gg.ggplot(d, gg.aes("value", "score"))
+             + gg.geom_segment(gg.aes(x="x", xend="xend", y="y", yend="yend", color="patient_id"), data=pd.DataFrame(seg), size=0.8)
+             + gg.geom_point(gg.aes(color="patient_id"), size=4)
+             + gg.labs(x=f"{v} (centred per patient)"))
+    else:
+        d["value"] = d["value"].astype(str)
+        p = (gg.ggplot(d, gg.aes("value", "score"))
+             + gg.geom_boxplot(outlier_shape="", width=0.5)
+             + gg.geom_jitter(gg.aes(color="patient_id"), width=0.1, height=0, size=4)
+             + gg.labs(x=v))
+    return (p + gg.scale_color_manual(values=pat_cols_m) + gg.labs(y=f"{f} score", color="patient", title=title)
+            + gg.theme_bw() + my_theme + gg.theme(figure_size=(8, 6)))
+
+
+def weights_plot(f, n=15):
+    rows = []
+    for view, w in gene_loadings.items():
+        s = w.loc[f].sort_values()
+        top = pd.concat([s.head(n), s.tail(n)])
+        rows.append(pd.DataFrame({"gene": top.index, "weight": top.values, "view": view}))
+    d = pd.concat(rows)
+    d["label"] = d["gene"] + "__" + d["view"]
+    d["label"] = pd.Categorical(d["label"], d.sort_values("weight")["label"].unique())
+    d["direction"] = np.where(d["weight"] > 0, "positive", "negative")
+    return (gg.ggplot(d, gg.aes("label", "weight", fill="direction"))
+            + gg.geom_col()
+            + gg.coord_flip()
+            + gg.facet_wrap("view", scales="free", ncol=3)
+            + gg.scale_x_discrete(labels=lambda l: [x.split("__")[0] for x in l])
+            + gg.scale_fill_manual(values={"positive": tab10[3], "negative": tab10[0]})
+            + gg.labs(x="", y=f"{f} weight", fill="", title=f"{f}: top {n} genes each way per view")
+            + gg.theme_bw() + my_theme
+            + gg.theme(figure_size=(18, 10 * math.ceil(len(gene_loadings) / 3)), axis_text_y=gg.element_text(size=11)))
+
+
+def progeny_plot(f):
+    d = pd.concat([pd.DataFrame({"pathway": r["pw_acts"].columns, "activity": r["pw_acts"].loc[f].values,
+                                 "padj": r["pw_padj"].loc[f].values, "view": view}) for view, r in mcp_pws.items()])
+    d["star"] = np.where(d["padj"] < 0.05, "*", "")
+    lim = d["activity"].abs().max()
+    p = (gg.ggplot(d, gg.aes("view", "pathway", fill="activity"))
+         + gg.geom_tile(color="white")
+         + gg.geom_text(gg.aes(label="star"), size=16, va="center")
+         + gg.scale_fill_gradient2(low=tab10[0], mid="white", high=tab10[3], midpoint=0, limits=(-lim, lim))
+         + gg.labs(x="", y="", fill="ULM\nactivity", title=f"{f}: PROGENy")
+         + gg.theme_bw() + my_theme + gg.theme(figure_size=(2.2 * len(mcp_pws) + 3, 7)))
+    return p, d
+
+
+def ulm_plot(f, d_pw, n_lab=5):
+    # ULM regresses the factor weights of all genes of the view on the PROGENy weights (0 for non-targets);
+    # the activity is the t of the slope. Pathways with padj < 0.05 in any view
+    pws = sorted(d_pw.loc[d_pw["padj"] < 0.05, "pathway"].unique())
+    if not pws:
+        return None
+    rows = []
+    for view, w in gene_loadings.items():
+        s = w.loc[f]
+        for pw in pws:
+            net = progeny[progeny["source"] == pw].set_index("target")["weight"]
+            d = pd.DataFrame({"gene": s.index, "factor_w": s.values, "progeny_w": net.reindex(s.index).fillna(0).values})
+            d["target"] = d["gene"].isin(net.index)
+            # contribution to the slope: centred factor weight x PROGENy weight; label the strongest targets
+            d["contrib"] = (d["factor_w"] - d["factor_w"].mean()) * d["progeny_w"]
+            st = d_pw[(d_pw["view"] == view) & (d_pw["pathway"] == pw)]  # empty if too few targets for ULM
+            t = f"t = {st['activity'].iloc[0]:.2f}{' *' if st['padj'].iloc[0] < 0.05 else ''}" if len(st) else "not tested"
+            d["label"] = np.where(d["gene"].isin(d[d["target"]].nlargest(n_lab, "contrib", keep="first")["gene"]) |
+                                  d["gene"].isin(d[d["target"]].nsmallest(n_lab, "contrib", keep="first")["gene"]), d["gene"], "")
+            d["panel"] = f"{view} | {pw}\n{t}, {d['target'].sum()} targets"
+            rows.append(d.assign(view=view, pathway=pw))
+    d = pd.concat(rows)
+    d["panel"] = pd.Categorical(d["panel"], d.sort_values(["pathway", "view"])["panel"].unique())
+    return (gg.ggplot(d, gg.aes("progeny_w", "factor_w"))
+            + gg.geom_jitter(data=d[~d["target"]], color="lightgrey", width=0.15, height=0, size=1)
+            + gg.geom_smooth(method="lm", color="black", size=0.6, se=False)
+            + gg.geom_point(gg.aes(color="target"), data=d[d["target"]], size=2)
+            + gg.geom_text(gg.aes(label="label"), data=d[d["label"] != ""], size=9,
+                           adjust_text={"arrowprops": {"arrowstyle": "-", "lw": 0.3, "color": "grey"}})
+            + gg.scale_x_continuous(expand=(0.15, 0))
+            + gg.facet_wrap("panel", scales="free_x", ncol=len(gene_loadings))
+            + gg.scale_color_manual(values={True: tab10[3]}, guide=None)
+            + gg.labs(x="PROGENy weight (0: not a target)", y=f"{f} weight",
+                      title=f"{f}: factor weights vs PROGENy weights (grey: non-targets; line: ULM fit)")
+            + gg.theme_bw() + my_theme
+            + gg.theme(figure_size=(4 * len(gene_loadings), 4.5 * len(pws)), strip_text=gg.element_text(size=12)))
+
+
+print("::: {.panel-tabset}\n")
+for f in sel_factors:
+    print(f"\n## {f}\n")
+    for v in selected.loc[selected["factor"] == f, "variable"]:
+        p = score_plot(f, v)
+        p.save(f"{figdir}/immune_ct2_centred_{f}_vs_{v}.pdf", verbose=False)
+        p.show()
+    p = weights_plot(f)
+    p.save(f"{figdir}/immune_ct2_centred_{f}_top_genes.pdf", verbose=False)
+    p.show()
+    p, d = progeny_plot(f)
+    p.save(f"{figdir}/immune_ct2_centred_{f}_progeny.pdf", verbose=False)
+    p.show()
+    d.to_csv(f"{resdir}/immune_ct2_centred_{f}_progeny.csv", index=False)
+    p = ulm_plot(f, d)
+    if p is not None:
+        p.save(f"{figdir}/immune_ct2_centred_{f}_progeny_ulm.pdf", verbose=False, limitsize=False)
+        p.show()
+    pd.concat({view: w.loc[f] for view, w in gene_loadings.items()}, names=["view", "gene"]).rename("weight").to_csv(
+        f"{resdir}/immune_ct2_centred_{f}_weights.csv")
+print("\n:::\n")
+```

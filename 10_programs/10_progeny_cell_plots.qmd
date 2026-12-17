@@ -1,0 +1,341 @@
+---
+title: "PROGENy and pathway genes per cell type: plots"
+author: "Martín Suárez Álvarez"
+date: today
+format:
+    html:
+        embed-resources: true
+        code-fold: true
+        theme: minty
+        toc: true
+jupyter: kkik_parse
+---
+
+# Pre
+
+Plots from the tables of `10_progeny_cells` (run that first). Pre-colectomy biopsies only (22).
+
+- `progeny`: mean per-cell PROGENy ULM score per biopsy × `cell_type_2`, one column per pathway.
+- `genes`: long table of TNF / NF-κB / JAK-STAT (incl. ISGs) / IL-10 / epithelial readout genes per biopsy × `cell_type_2`, with mean log-normalised expression (`expr`) and fraction of expressing cells (`frac`).
+
+Both carry `n_cells` (no minimum applied) and the clinical metadata.
+
+```{python}
+import os
+import warnings
+
+warnings.filterwarnings("ignore")
+import matplotlib.colors as mcolors
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+import plotnine as gg
+import glasbey
+
+plt.rcParams["font.sans-serif"] = "Nimbus sans"
+my_theme = gg.theme(
+    text=gg.element_text(family="Nimbus sans"),
+    panel_grid_major=gg.element_blank(),
+    panel_grid_minor=gg.element_blank(),
+    panel_border=gg.element_rect(color="black", fill="none", size=0.5 * 72.27 / 25.4),
+    panel_background=gg.element_blank(),
+    legend_text=gg.element_text(size=16),
+    legend_title=gg.element_text(size=16),
+    axis_title=gg.element_text(size=16),
+    axis_text=gg.element_text(size=16, color="black"),
+    axis_line=gg.element_blank(),
+    plot_title=gg.element_text(size=16),
+    strip_background=gg.element_blank(),
+    strip_text=gg.element_text(size=16),
+)
+tab10 = [mcolors.to_hex(c) for c in plt.cm.tab10.colors]
+puor = [mcolors.to_hex(c) for c in plt.cm.PuOr_r(np.linspace(0, 1, 10))]
+step = "10_programs"
+resdir, figdir = (
+    f"{step}/outputs/files/progeny_cells",
+    f"{step}/outputs/figures/progeny_cell_plots",
+)
+os.makedirs(figdir, exist_ok=True)
+focus = ["TNFa", "JAK-STAT", "NFkB"]
+min_cells = 20
+```
+
+# Data
+
+```{python}
+progeny = pd.read_csv(f"{resdir}/progeny_per_sample_cell_type_2_clinical.csv", low_memory=False)
+genes = pd.read_csv(f"{resdir}/genes_per_sample_cell_type_2_clinical.csv", low_memory=False)
+pathways = progeny.columns[progeny.columns.get_loc("sample") + 2 : progeny.columns.get_loc("n_cells")].tolist()
+
+# biopsy × cell type units with enough cells (as in 10_progeny_cells)
+progeny = progeny[progeny["n_cells"] >= min_cells]
+genes = genes[genes["n_cells"] >= min_cells]
+
+# long PROGENy, same layout as the gene table
+progeny_long = progeny.melt(id_vars=[c for c in progeny.columns if c not in pathways], value_vars=pathways, var_name="pathway", value_name="score")
+
+patients = sorted(progeny["patient_id"].astype(str).unique())
+pat_cols = dict(zip(patients, [c for i, c in enumerate(tab10) if i not in (0, 3)]))
+infl_cols = {"inflamed": tab10[3], "non_inflamed": tab10[0]}
+act_cols = {"active": tab10[1], "mixed": tab10[7], "quiet": tab10[2]}
+for d in (progeny, progeny_long, genes):
+    d["patient_id"] = d["patient_id"].astype(str)
+    d["activity"] = pd.Categorical(d["activity"], ["active", "mixed", "quiet"])
+
+print(pathways)
+print(progeny.shape, progeny_long.shape, genes.shape)
+genes[["gene", "source", "role"]].drop_duplicates().groupby("source")["gene"].apply(", ".join).to_frame()
+```
+
+# Plots
+
+## TNF
+```{python}
+d_tnf = progeny_long[progeny_long["pathway"] == "TNFa"].copy()
+
+d_tnf["score_z"] = d_tnf.groupby("cell_type_2")["score"].transform(
+    lambda s: (s - s.mean()) / s.std()
+)
+
+(
+    gg.ggplot(
+        d_tnf,
+        gg.aes(x="sample", y="cell_type_2", fill="score"),
+    )
+    + gg.geom_tile()
+    + my_theme
+    + gg.theme(axis_text_x=gg.element_text(angle=45, ha="right"))
+    + gg.scale_fill_gradient2(low=puor[0], mid="white", high=puor[-2], midpoint=0)
+    + gg.facet_grid(cols="patient_id", scales="free_x", space="free_x")
+    + gg.coord_fixed()
+)
+```
+
+
+## JAK-STAT
+```{python}
+d_jakstat = progeny_long[progeny_long["pathway"] == "JAK-STAT"].copy()
+
+d_jakstat["score_z"] = d_jakstat.groupby("cell_type_2")["score"].transform(
+    lambda s: (s - s.mean()) / s.std()
+)
+
+(
+    gg.ggplot(
+        d_jakstat,
+        gg.aes(x="sample", y="cell_type_2", fill="score"),
+    )
+    + gg.geom_tile()
+    + my_theme
+    + gg.theme(axis_text_x=gg.element_text(angle=45, ha="right"))
+    + gg.scale_fill_gradient2(low=puor[0], mid="white", high=puor[-2], midpoint=0)
+    + gg.facet_grid(cols="patient_id", scales="free_x", space="free_x")
+    + gg.coord_fixed()
+)
+```
+## Which cell types carry the pathways
+
+Pooled over biopsies: mean of the per-biopsy values weighted by `n_cells` (biopsy × cell type units with ≥ 20 cells), so each cell counts once. Heatmap: PROGENy score scaled 0-1 per pathway across cell types (where each pathway is highest). Dot plots: dot size = fraction of expressing cells, colour = mean expression scaled 0-1 per gene (as `standard_scale="var"` in scanpy).
+
+```{python}
+compartment = {
+    "Epithelial": ["Stem_TA", "Colonocytes", "Goblet_cells", "Enteroendocrine_cells", "Epithelial_other"],
+    "Immune": ["T_ILC_NK", "B_cells", "PC_IgA", "PC_IgG", "PC_IgM", "Myeloid", "Mast_cells"],
+    "Stromal": ["Fibroblasts", "Pericytes", "Smooth_muscle_cells", "Endothelial_cells", "Lymphatic_endothelium", "Glia"],
+}
+ct_order = [ct for cts in compartment.values() for ct in cts]
+ct_comp = {ct: comp for comp, cts in compartment.items() for ct in cts}
+assert set(progeny["cell_type_2"]) <= set(ct_order)
+
+
+def pooled(df, by, cols):
+    w = df[cols].mul(df["n_cells"], axis=0).groupby([df[b] for b in by]).sum()
+    out = w.div(df.groupby(by)["n_cells"].sum(), axis=0).reset_index()
+    out["compartment"] = pd.Categorical(out["cell_type_2"].map(ct_comp), list(compartment))
+    out["cell_type_2"] = pd.Categorical(out["cell_type_2"], ct_order)
+    return out
+
+
+heat = pooled(progeny_long[progeny_long["pathway"].isin(focus)], ["cell_type_2", "pathway"], ["score"])
+heat["score_scaled"] = heat.groupby("pathway")["score"].transform(lambda s: (s - s.min()) / (s.max() - s.min()))
+
+# broadly expressed signalling components, little difference between cell types
+housekeeping = ["JAK1", "JAK2", "TYK2", "STAT3", "IL6ST", "IFNAR1", "IFNGR1", "TRADD", "TRAF2", "RELA"]
+dots = pooled(genes[genes["source"].isin(["TNF", "JAK-STAT", "NFkB"]) & ~genes["gene"].isin(housekeeping)], ["cell_type_2", "gene"], ["expr", "frac"])
+dots = dots.merge(genes[["gene", "source", "role"]].drop_duplicates(), on="gene")
+dots["expr_scaled"] = dots.groupby("gene")["expr"].transform(lambda s: (s - s.min()) / (s.max() - s.min()))
+
+# one plot: row facets = PROGENy / gene source (and role), shared cell-type columns
+blocks = ["PROGENy", "TNF", "JAK-STAT", "NFkB"]
+gene_order = genes.loc[genes["source"].isin(blocks) & ~genes["gene"].isin(housekeeping), ["gene", "source", "role"]].drop_duplicates()
+role_names = {"pathway": "pathway", "ligand": "ligand", "receptor": "receptor", "signalling": "signalling", "kinase": "kinase",
+              "transcription_factor": "TF", "feedback": "feedback", "ISG_type_I": "ISG type I", "ISG_IFNg": "ISG IFN-γ",
+              "subunit": "subunit", "inhibitor": "inhibitor", "target": "target"}
+
+
+def as_rows(d):
+    d["block"] = pd.Categorical(d["block"], blocks)
+    d["role"] = pd.Categorical(d["role"].map(role_names), [role_names[r] for r in ["pathway"] + gene_order["role"].unique().tolist()])
+    d["row"] = pd.Categorical(d["row"], (focus + gene_order["gene"].tolist())[::-1])
+    return d
+
+
+def pathway_fig(heat):
+    return (
+        gg.ggplot(mapping=gg.aes("cell_type_2", "row"))
+        + gg.geom_tile(gg.aes(fill="score_scaled"), data=heat, color="white")
+        + gg.geom_point(gg.aes(size="frac", color="expr_scaled"), data=dots)
+        + gg.scale_fill_gradient(low="white", high=puor[-2], limits=(0, 1))
+        + gg.scale_color_cmap("magma_r", limits=(0, 1))
+        + gg.scale_size_area(max_size=6)
+        + gg.facet_grid(rows=["block", "role"], cols="compartment", scales="free", space="free")
+        + gg.labs(x="", y="", fill="scaled\nPROGENy", color="scaled\nexpression", size="fraction\nof cells")
+        + my_theme
+        + gg.theme(
+            axis_text_x=gg.element_text(angle=90, ha="center", va="top"),
+            axis_text_y=gg.element_text(size=11),
+            strip_text_y=gg.element_text(angle=0, ha="left", size=11),
+            figure_size=(14, 0.3 * (len(focus) + gene_order["gene"].nunique()) + 3),
+        )
+    )
+
+
+heat = as_rows(heat.assign(block="PROGENy", role="pathway", row=heat["pathway"].astype(str)))
+dots = as_rows(dots.assign(block=dots["source"], row=dots["gene"]))
+fig = pathway_fig(heat)
+fig.save(f"{figdir}/pathways_cell_types_heatmap_dotplots.pdf", verbose=False)
+fig
+```
+
+## Epithelial pathway activity over time
+
+PROGENy score of the epithelial compartment per biopsy: all epithelial cell types pooled (mean over cells, from the unfiltered table; biopsies with ≥ 20 epithelial cells). Lines join the inflamed-site biopsies of each patient; the same-day paired non-inflamed biopsies (KS2102_T3_2, KS2110_T1_2) are shown as points only. Raw scores (not scaled), so values are comparable over time within a pathway.
+
+```{python}
+from mizani.breaks import breaks_extended
+
+epi = pd.read_csv(
+    f"{resdir}/progeny_per_sample_cell_type_2_clinical.csv", low_memory=False
+)
+epi = epi[epi["cell_type_2"].isin(compartment["Epithelial"])]
+w = epi[focus].mul(epi["n_cells"], axis=0).groupby(epi["sample"]).sum()
+n_epi = epi.groupby("sample")["n_cells"].sum()
+epi_time = (
+    w.div(n_epi, axis=0)
+    .assign(n_cells=n_epi)
+    .query("n_cells >= @min_cells")
+    .reset_index()
+)
+epi_time = epi_time.merge(
+    epi.drop_duplicates("sample")[
+        [
+            "sample",
+            "patient_id",
+            "days",
+            "inflammation",
+            "paired_non_inflamed",
+            "on_iv_betapred_at_collection",
+            "response_group",
+            "albumin",
+            "Mayo",
+        ]
+    ],
+    on="sample",
+)
+epi_time = epi_time.melt(
+    id_vars=[c for c in epi_time.columns if c not in focus],
+    value_vars=focus,
+    var_name="pathway",
+    value_name="score",
+)
+epi_time["pathway"] = pd.Categorical(epi_time["pathway"], focus)
+epi_time["patient_id"] = epi_time["patient_id"].astype(str)
+epi_time["IV Betapred"] = (
+    epi_time["on_iv_betapred_at_collection"]
+    .astype(str)
+    .map({"True": "yes", "False": "no"})
+    .fillna("unknown")
+)
+epi_time["patient"] = (
+    epi_time["patient_id"] + "\n" + epi_time["response_group"].str.replace("_", "-")
+)
+print(
+    epi_time.drop_duplicates("sample").groupby("patient_id")["sample"].count().to_dict()
+)
+
+def time_plot(d, ylab):
+    return (
+        gg.ggplot(d, gg.aes("days", "score"))
+        + gg.geom_line(
+            gg.aes(color="patient_id"),
+            data=d[~d["paired_non_inflamed"]],
+            size=1,
+            show_legend=False,
+        )
+        + gg.geom_point(
+            gg.aes(fill="inflammation", shape="IV Betapred"), size=4, stroke=0.5
+        )
+        + gg.scale_color_manual(values=pat_cols)
+        + gg.scale_fill_manual(values=infl_cols)
+        + gg.scale_shape_manual(values={"no": "o", "yes": "^", "unknown": "s"})
+        + gg.scale_x_continuous(breaks=breaks_extended(n=3))
+        + gg.guides(fill=gg.guide_legend(override_aes={"shape": "o"}))
+        + gg.facet_grid(rows="pathway", cols="patient", scales="free")
+        + gg.labs(
+            x="days from admission",
+            y=ylab,
+            fill="",
+            shape="IV Betapred",
+        )
+        + my_theme
+        + gg.theme(figure_size=(22, 9), strip_text_x=gg.element_text(size=13))
+    )
+
+
+p = time_plot(epi_time, "PROGENy score (epithelium)")
+p.save(f"{figdir}/epithelial_pathways_over_time.pdf", verbose=False)
+p
+```
+
+# Pseudobulk scores
+
+The same plots with PROGENy scored on pseudobulks (sum of counts per biopsy × cell type or compartment, one gene set per level, see `10_progeny_cells`). Much less sensitive to sequencing depth than the mean of per-cell scores (epithelium: Spearman ρ with median depth ≈ 0.1-0.3 instead of 0.7).
+
+```{python}
+pb = pd.read_csv(f"{resdir}/progeny_pseudobulk_per_sample_clinical.csv", low_memory=False)
+pb["patient_id"] = pb["patient_id"].astype(str)
+pb.groupby(["level", "group"])["sample"].nunique().rename("biopsies").to_frame().T
+```
+
+## Which cell types carry the pathways (pseudobulk)
+
+Heatmap: mean pseudobulk score over biopsies (each biopsy counts once), scaled 0-1 per pathway across cell types. Dots as above (per-cell expression).
+
+```{python}
+heat_pb = (pb[pb["level"] == "cell_type_2"].melt(id_vars=["sample", "group"], value_vars=focus, var_name="pathway", value_name="score")
+           .groupby(["group", "pathway"], as_index=False)["score"].mean().rename(columns={"group": "cell_type_2"}))
+heat_pb = heat_pb[heat_pb["cell_type_2"].isin(heat["cell_type_2"].astype(str))]  # same columns as the per-cell figure
+heat_pb["score_scaled"] = heat_pb.groupby("pathway")["score"].transform(lambda s: (s - s.min()) / (s.max() - s.min()))
+heat_pb["compartment"] = pd.Categorical(heat_pb["cell_type_2"].map(ct_comp), list(compartment))
+heat_pb["cell_type_2"] = pd.Categorical(heat_pb["cell_type_2"], ct_order)
+heat_pb = as_rows(heat_pb.assign(block="PROGENy", role="pathway", row=heat_pb["pathway"]))
+fig_pb = pathway_fig(heat_pb)
+fig_pb.save(f"{figdir}/pathways_cell_types_heatmap_dotplots_pseudobulk.pdf", verbose=False)
+fig_pb
+```
+
+## Epithelial pathway activity over time (pseudobulk)
+
+Epithelial compartment pseudobulk per biopsy (≥ 20 epithelial cells and 1,000 counts).
+
+```{python}
+epi_pb = pb[(pb["level"] == "cell_type_1") & (pb["group"] == "Epithelial")]
+epi_pb = epi_pb.melt(id_vars=["sample", "patient_id", "days", "inflammation", "paired_non_inflamed", "on_iv_betapred_at_collection", "response_group"],
+                     value_vars=focus, var_name="pathway", value_name="score")
+epi_pb["pathway"] = pd.Categorical(epi_pb["pathway"], focus)
+epi_pb["IV Betapred"] = epi_pb["on_iv_betapred_at_collection"].astype(str).map({"True": "yes", "False": "no"}).fillna("unknown")
+epi_pb["patient"] = epi_pb["patient_id"] + "\n" + epi_pb["response_group"].str.replace("_", "-")
+p_pb = time_plot(epi_pb, "PROGENy score (epithelium, pseudobulk)")
+p_pb.save(f"{figdir}/epithelial_pathways_over_time_pseudobulk.pdf", verbose=False)
+p_pb
+```

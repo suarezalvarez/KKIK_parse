@@ -1,0 +1,57 @@
+Fri Dec 11 02:34:39 PM CET 2026
+== 14_taurus_geps
+
+Starting kkik_parse kernel...[IPKernelApp] WARNING | Kernel is running over TCP without encryption. All communication (including code and outputs) is sent in plain text and is susceptible to eavesdropping. Use IPC transport or launch with kernel manager-provisioned CurveZMQ keys to enable transport encryption.
+Done
+
+Executing '14_taurus_geps.quarto_ipynb'
+  Cell 1/20: ''...Done
+  Cell 2/20: ''...Done
+  Cell 3/20: ''...Done
+  Cell 4/20: ''...Done
+  Cell 5/20: ''...Done
+  Cell 6/20: ''...Done
+  Cell 7/20: ''...Done
+  Cell 8/20: ''...Done
+  Cell 9/20: ''...Done
+  Cell 10/20: ''...Done
+  Cell 11/20: ''...Done
+  Cell 12/20: ''...Done
+  Cell 13/20: ''...Done
+  Cell 14/20: ''...Done
+  Cell 15/20: ''...Done
+  Cell 16/20: ''...Done
+  Cell 17/20: ''...Done
+  Cell 18/20: ''...Done
+  Cell 19/20: ''...Done
+  Cell 20/20: ''...Done
+
+[1mpandoc [22m
+  to: html
+  output-file: 14_taurus_geps.html
+  standalone: true
+  embed-resources: true
+  section-divs: true
+  html-math-method: mathjax
+  wrap: none
+  default-image-extension: png
+  toc: true
+  variables: {}
+  
+[1mmetadata[22m
+  document-css: false
+  link-citations: true
+  date-format: long
+  lang: en
+  engines:
+    - path: /home/marsua/minstallation/miniforge3/share/quarto/extension-subtrees/julia-engine/_extensions/julia-engine/julia-engine.js
+  title: TAURUS cNMF gene expression programmes scored in the Parse cohort
+  author: Martín Suárez Álvarez
+  date: today
+  jupyter: kkik_parse
+  theme: minty
+  
+Output created: 14_taurus_geps.html
+
+EXIT: 0
+Fri Dec 11 02:35:11 PM CET 2026

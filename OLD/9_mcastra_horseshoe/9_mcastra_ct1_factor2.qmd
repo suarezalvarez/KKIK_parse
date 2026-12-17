@@ -1,0 +1,277 @@
+---
+title: "MOFA-FLEX ct1 model: disease activity classes and Factor 2"
+author: "Martín Suárez Álvarez"
+date: today
+format:
+    html:
+        embed-resources: true
+        code-fold: true
+        theme: minty
+        toc: true
+jupyter: kkik_parse
+---
+
+# Pre
+
+::: {.callout-note}
+The `uv` python interpreter lives in `~/minstallation/.venvs/KKIK_parse/bin/python`
+
+Render from the project root after `9_mcastra_mofa_ct1` (`run_mcastra_mofa_approaches.sh`), which writes the scores, R² and weights read here:
+
+```bash
+bash 9_mcastra/run_ct1_factor2.sh
+```
+:::
+
+Follow-up of the `ct1` model (`9_mcastra_mofa_ct1.html`: all cells, one view per `cell_type_1`, not centred per patient, MOFA-FLEX horseshoe, K = 10, seed 42). Two parts:
+
+1. The biopsies on the Mayo vs albumin plane, with the activity classes used in the model tests (*active*: Mayo sub-score of the segment ≥ 2 and albumin < 35 g/L; *quiet*: Mayo ≤ 1 and albumin ≥ 35 g/L; the rest *mixed*).
+2. **Factor 2**: what it follows (patients, clinical values, technical variables) and what it is made of (top genes and pathway enrichment of the weights per view).
+
+```{python}
+import warnings
+warnings.filterwarnings("ignore", category=FutureWarning)
+warnings.filterwarnings("ignore", category=UserWarning)
+
+import os
+import anndata as ad
+import decoupler as dc
+import matplotlib.colors as mcolors
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+import plotnine as gg
+import session_info
+from scipy import stats
+
+plt.rcParams["font.sans-serif"] = "Nimbus sans"
+my_theme = gg.theme(
+    text=gg.element_text(family="Nimbus sans"),
+    panel_grid_major=gg.element_blank(),
+    panel_grid_minor=gg.element_blank(),
+    panel_border=gg.element_rect(color="black", fill="none", size=0.5 * 72.27 / 25.4),
+    panel_background=gg.element_blank(),
+    legend_text=gg.element_text(size=16),
+    legend_title=gg.element_text(size=16),
+    axis_title=gg.element_text(size=16),
+    axis_text=gg.element_text(size=16, color="black"),
+    axis_line=gg.element_blank(),
+    plot_title=gg.element_text(size=16),
+    strip_background=gg.element_blank(),
+    strip_text=gg.element_text(size=16),
+)
+tab10 = [mcolors.to_hex(c) for c in plt.cm.tab10.colors]
+resdir, figdir = "9_mcastra/outputs/files", "9_mcastra/outputs/figures"
+name, fac = "ct1", "Factor 2"
+```
+
+# Data
+
+```{python}
+clin = pd.read_csv("../../KKIK_crossmodalities/metadata/KKIK_samples_all_modalities.csv")
+clin = clin[clin["modality"] == "scRNAseq_PARSE"].copy()
+clin["sample"] = clin["sample_id"].replace({"KS2015_T3_1": "KS2015_T3"})  # Parse sample name
+clin = clin.set_index("sample")
+for c in ["visit_date", "baseline_date"]:
+    clin[c] = pd.to_datetime(clin[c])
+clin["days"] = (clin["visit_date"] - clin["baseline_date"]).dt.days
+clin["mayo_segment"] = pd.to_numeric(clin["endo_desc_sigmoid"], errors="coerce")
+clin["activity"] = np.select(
+    [(clin["mayo_segment"] >= 2) & (clin["albumin"] < 35), (clin["mayo_segment"] <= 1) & (clin["albumin"] >= 35)],
+    ["active", "quiet"], "mixed")
+clin["iv_betapred"] = clin["on_iv_betapred_at_collection"].fillna(False).astype(bool)
+
+scores = pd.read_csv(f"{resdir}/{name}_scores.csv", index_col=0)
+r2 = pd.read_csv(f"{resdir}/{name}_r2.csv")
+weights = pd.read_csv(f"{resdir}/{name}_weights.csv", index_col=[0, 1])
+d = scores.join(clin)
+
+patients = sorted(clin["patient_id"].unique())
+pat_cols = dict(zip(patients, [c for i, c in enumerate(tab10) if i not in (0, 3)]))  # tab10 without blue and red
+infl_shapes = {"inflamed": "o", "non_inflamed": "^"}
+act_cols = {"active": tab10[1], "mixed": tab10[7], "quiet": tab10[2]}
+print(len(d), "biopsies in the model")
+```
+
+# Activity classes on the Mayo vs albumin plane
+
+Each point is a biopsy of the model (Mayo jittered vertically by ±0.1 so that biopsies with the same values stay visible). Dashed lines: the class thresholds (albumin 35 g/L; Mayo between 1 and 2). Biopsies without an albumin value (all *mixed*) are drawn at the left, in the grey band. Right: the same plane coloured by the Factor 2 score.
+
+```{python}
+#| fig-width: 16
+#| fig-height: 7
+p_ = d[["patient_id", "inflammation", "activity", "mayo_segment", "albumin", fac]].copy()
+p_["missing_alb"] = p_["albumin"].isna()
+x_na = np.nanmin(p_["albumin"]) - 4
+p_["x"] = p_["albumin"].fillna(x_na)
+rng = np.random.default_rng(1)
+p_["y"] = p_["mayo_segment"] + rng.uniform(-0.1, 0.1, len(p_))
+p_["label"] = p_.index.str.replace("KS", "")
+
+
+def plane(col, scale, title):
+    return (gg.ggplot(p_, gg.aes("x", "y"))
+            + gg.annotate("rect", xmin=x_na - 1.5, xmax=x_na + 1.5, ymin=-0.4, ymax=3.4, fill="lightgrey", alpha=0.4)
+            + gg.geom_vline(xintercept=35, linetype="dashed", color="grey")
+            + gg.geom_hline(yintercept=1.5, linetype="dashed", color="grey")
+            + gg.geom_point(gg.aes(color=col, shape="inflammation"), size=4)
+            + gg.geom_text(gg.aes(label="label"), size=8, nudge_x=0.9, ha="left")
+            + scale + gg.scale_shape_manual(values=infl_shapes)
+            + gg.scale_x_continuous(breaks=[x_na, 20, 25, 30, 35, 40], labels=["n/a", "20", "25", "30", "35", "40"])
+            + gg.scale_y_continuous(breaks=[0, 1, 2, 3])
+            + gg.labs(x="Albumin (g/L)", y="Mayo sub-score (segment)", shape="", title=title)
+            + gg.theme_bw() + my_theme + gg.theme(figure_size=(8, 7)))
+
+
+p1 = plane("activity", gg.scale_color_manual(values=act_cols), "Activity class")
+lim = p_[fac].abs().max()
+p2 = plane(fac, gg.scale_color_gradient2(low=tab10[0], mid="lightgrey", high=tab10[3], limits=(-lim, lim)), fac)
+p = p1 | p2
+p.save(f"{figdir}/{name}_mayo_albumin_activity.pdf", verbose=False)
+p
+```
+
+```{python}
+pd.crosstab(d["activity"], d["patient_id"], margins=True)
+```
+
+# Factor 2
+
+## Variance explained
+
+```{python}
+r2[r2["factor"] == fac].set_index("view")["R2"].round(1).rename("R² (%)").to_frame()
+```
+
+## Factor 2 by patient and over time
+
+Each biopsy, coloured by patient; lines join the biopsies of a patient in time (same-day biopsies both drawn).
+
+```{python}
+#| fig-width: 16
+#| fig-height: 6
+p_["days"] = d["days"]
+p_["response"] = d["response_group"].map({"responder": "R", "non_responder": "NR"})
+p_["patient_lab"] = p_["patient_id"] + " (" + p_["response"] + ")"
+order = p_.groupby("patient_lab")[fac].median().sort_values().index
+p_["patient_lab"] = pd.Categorical(p_["patient_lab"], order)
+lab_cols = {f"{p} ({r})": pat_cols[p] for p, r in p_[["patient_id", "response"]].drop_duplicates().values}
+a = (gg.ggplot(p_, gg.aes("patient_lab", fac))
+     + gg.geom_hline(yintercept=0, color="grey")
+     + gg.geom_point(gg.aes(color="patient_lab", shape="inflammation"), size=4)
+     + gg.scale_color_manual(values=lab_cols, guide=None) + gg.scale_shape_manual(values=infl_shapes)
+     + gg.labs(x="", y=f"{fac} score", shape="")
+     + gg.theme_bw() + my_theme + gg.theme(figure_size=(8, 6), axis_text_x=gg.element_text(rotation=45, ha="right")))
+b = (gg.ggplot(p_.sort_values("days"), gg.aes("days", fac, color="patient_id"))
+     + gg.geom_hline(yintercept=0, color="grey")
+     + gg.geom_line(gg.aes(group="patient_id"))
+     + gg.geom_point(gg.aes(shape="inflammation"), size=4)
+     + gg.scale_color_manual(values=pat_cols) + gg.scale_shape_manual(values=infl_shapes)
+     + gg.labs(x="Days from admission", y=f"{fac} score", color="Patient", shape="")
+     + gg.theme_bw() + my_theme + gg.theme(figure_size=(8, 6)))
+p = a | b
+p.save(f"{figdir}/{name}_{fac.replace(' ', '')}_patients.pdf", verbose=False)
+p
+```
+
+## Association with clinical and technical variables
+
+Spearman for continuous variables and Mann-Whitney / Kruskal-Wallis for groups, across all biopsies of the model (not adjusted for patient), and, for continuous variables, also within patients (Spearman on values centred on the patient mean, patients with ≥ 2 values). Technical variables per biopsy from the merged object: number of cells per compartment, fraction of the biopsy's cells in each compartment, and median counts per cell. Exploratory, no multiple-testing correction.
+
+```{python}
+obs = ad.read_h5ad("7_merge/outputs/files/sc.h5ad", backed="r").obs
+obs = obs[obs["sample"].isin(d.index)]
+tech = pd.crosstab(obs["sample"], obs["cell_type_1"]).add_prefix("n_cells_")
+tech = tech.join(pd.crosstab(obs["sample"], obs["cell_type_1"], normalize="index").add_prefix("frac_"))
+tech["n_cells_total"] = obs.groupby("sample", observed=True).size()
+tech["median_counts_per_cell"] = obs.groupby("sample", observed=True)["total_counts"].median()
+d = d.join(tech)
+
+cont = ["mayo_segment", "albumin", "crp", "calprotectin", "hemoglobin", "days"] + list(tech.columns)
+rows = []
+for v in cont:
+    x = d[[fac, v, "patient_id"]].dropna()
+    x[v] = x[v].astype(float)
+    rho, pv = stats.spearmanr(x[fac], x[v])
+    xm = x[x["patient_id"].map(x["patient_id"].value_counts()) > 1]
+    c = xm[[fac, v]] - xm[[fac, v]].groupby(xm["patient_id"]).transform("mean")
+    rho_w, p_w = stats.spearmanr(c[fac], c[v]) if len(c) > 3 else (np.nan, np.nan)
+    rows.append({"variable": v, "n": len(x), "rho": rho, "p": pv, "rho within patients": rho_w, "p within": p_w})
+for v in ["inflammation", "activity", "response_group", "iv_betapred", "patient_id"]:
+    g = [x[fac].values for _, x in d.groupby(v)]
+    if v == "activity":
+        g = [d.loc[d[v] == "active", fac], d.loc[d[v] == "quiet", fac]]
+    pv = stats.mannwhitneyu(*g).pvalue if len(g) == 2 else stats.kruskal(*g).pvalue
+    rows.append({"variable": v, "n": len(d), "p": pv})
+assoc_f = pd.DataFrame(rows).set_index("variable")
+assoc_f.to_csv(f"{resdir}/{name}_{fac.replace(' ', '')}_associations.csv")
+assoc_f.round(3)
+```
+
+## Top genes per view
+
+Genes with the largest absolute weight on Factor 2 in each view (15 per sign). A positive weight means higher expression in biopsies with a high Factor 2 score.
+
+```{python}
+#| fig-width: 18
+#| fig-height: 9
+w = weights[fac].rename("weight").reset_index()
+views = r2.loc[r2["factor"] == fac].sort_values("R2", ascending=False)["view"].tolist()
+top = pd.concat([w[w["view"] == v].nlargest(15, "weight") for v in views]
+                + [w[w["view"] == v].nsmallest(15, "weight") for v in views])
+top["view"] = pd.Categorical(top["view"], views)
+top["sign"] = np.where(top["weight"] > 0, "positive", "negative")
+top["gene_view"] = top["gene"] + "__" + top["view"].astype(str)
+top = top.sort_values("weight")
+top["gene_view"] = pd.Categorical(top["gene_view"], top["gene_view"].unique())
+p = (gg.ggplot(top, gg.aes("gene_view", "weight", fill="sign"))
+     + gg.geom_col()
+     + gg.coord_flip()
+     + gg.facet_wrap("view", scales="free", ncol=len(views))
+     + gg.scale_x_discrete(labels=lambda labs: [l.split("__")[0] for l in labs])
+     + gg.scale_fill_manual(values={"positive": tab10[3], "negative": tab10[0]}, guide=None)
+     + gg.labs(x="", y=f"Weight on {fac}")
+     + gg.theme_bw() + my_theme + gg.theme(figure_size=(18, 9), axis_text_y=gg.element_text(size=10)))
+p.save(f"{figdir}/{name}_{fac.replace(' ', '')}_top_genes.pdf", verbose=False)
+p
+```
+
+## Pathway enrichment of the weights
+
+ULM (decoupler) of the Factor 2 weights of each view against MSigDB Hallmarks and PROGENy (top 500 genes per pathway). Positive score = pathway genes have positive weights (higher in high-scoring biopsies). Hallmarks shown: the 20 with the largest absolute score in any view; `*` BH p < 0.05.
+
+```{python}
+#| fig-width: 16
+#| fig-height: 9
+wmat = weights[fac].unstack("view").T.fillna(0)  # views x genes
+hallmark = dc.op.hallmark(organism="human")
+progeny = dc.op.progeny(organism="human", top=500)
+enr = []
+for label, net in [("Hallmark", hallmark), ("PROGENy", progeny)]:
+    es, pv = dc.mt.ulm(data=wmat, net=net)
+    e = es.stack().rename("score").to_frame().join(pv.stack().rename("padj")).reset_index()
+    e.columns = ["view", "pathway", "score", "padj"]
+    enr.append(e.assign(resource=label))
+enr = pd.concat(enr)
+enr.to_csv(f"{resdir}/{name}_{fac.replace(' ', '')}_enrichment.csv", index=False)
+keep_h = enr[enr["resource"] == "Hallmark"].groupby("pathway")["score"].apply(lambda s: s.abs().max()).nlargest(20).index
+show = enr[(enr["resource"] == "PROGENy") | enr["pathway"].isin(keep_h)].copy()
+show["pathway"] = show["pathway"].str.replace("HALLMARK_", "")
+show["label"] = show["score"].round(1).astype(str) + np.where(show["padj"] < 0.05, "*", "")
+lim = show["score"].abs().max()
+p = (gg.ggplot(show, gg.aes("view", "pathway", fill="score"))
+     + gg.geom_tile(color="white")
+     + gg.geom_text(gg.aes(label="label"), size=10)
+     + gg.facet_wrap("resource", scales="free_y")
+     + gg.scale_fill_gradient2(low=tab10[0], mid="white", high=tab10[3], limits=(-lim, lim))
+     + gg.labs(x="", y="", fill="ULM score")
+     + gg.theme_bw() + my_theme + gg.theme(figure_size=(16, 9), axis_text_y=gg.element_text(size=11)))
+p.save(f"{figdir}/{name}_{fac.replace(' ', '')}_enrichment.pdf", verbose=False)
+p
+```
+
+# Session info
+
+```{python}
+session_info.show()
+```

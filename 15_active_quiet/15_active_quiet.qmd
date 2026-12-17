@@ -1,0 +1,406 @@
+---
+title: "Differential expression active vs quiet biopsies: is there a detectable signal?"
+author: "Martín Suárez Álvarez"
+date: today
+format:
+    html:
+        embed-resources: true
+        code-fold: true
+        theme: minty
+        toc: true
+jupyter: kkik_parse
+---
+
+# Pre
+
+::: {.callout-note}
+Render from the project root after `7_merge`:
+
+```bash
+setsid nohup bash 15_active_quiet/run_active_quiet.sh > 15_active_quiet/nh_active_quiet.out 2>&1 & disown
+```
+:::
+
+The clearest contrast the cohort offers: **active** biopsies (sigmoid Mayo sub-score ≥ 2 and albumin < 35 g/L) against **quiet** biopsies (Mayo ≤ 1 and albumin ≥ 35 g/L), mixed biopsies left out. If the data carry a detectable disease-activity signal, it should show here; if not, subtler within-patient analyses (factor models, rmcorr scans) are unlikely to be reliable.
+
+The classes are mostly **between patients** (KS2201 is only active, KS2110 only quiet; KS2209 is the only patient with both), so the comparison mixes disease activity with patient differences. It is used as a test of whether the data carry signal, not as an estimate of the activity effect. Readouts:
+
+1. **Number of DE genes** per compartment / cell type (PyDESeq2 `~ activity`, pseudobulk per biopsy, no patient term).
+2. **Positive control**: known inflammation genes and gene sets (MSigDB hallmarks, PROGENy) should be higher in active biopsies.
+3. **Patient identity**: sex chromosome and HLA genes among the hits indicate that patient differences drive the result (the classes are sex-imbalanced if the table below says so).
+4. **Permutation null**: the same model on random relabellings of the same biopsies (5 "active" vs 7 "quiet"), for the three compartments. If active vs quiet gives no more DE genes than an arbitrary split of these biopsies, the contrast carries no more signal than patient and sample noise.
+
+```{python}
+import os
+import re
+import warnings
+
+warnings.filterwarnings("ignore")
+import decoupler as dc
+import matplotlib.colors as mcolors
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+import plotnine as gg
+import scanpy as sc
+import session_info
+from mizani.bounds import squish
+from pydeseq2.dds import DefaultInference, DeseqDataSet
+from pydeseq2.ds import DeseqStats
+from scipy import stats
+
+plt.rcParams["font.sans-serif"] = "Nimbus sans"
+my_theme = gg.theme(
+    text=gg.element_text(family="Nimbus sans"),
+    panel_grid_major=gg.element_blank(),
+    panel_grid_minor=gg.element_blank(),
+    panel_border=gg.element_rect(color="black", fill="none", size=0.5 * 72.27 / 25.4),
+    panel_background=gg.element_blank(),
+    legend_text=gg.element_text(size=16),
+    legend_title=gg.element_text(size=16),
+    axis_title=gg.element_text(size=16),
+    axis_text=gg.element_text(size=16, color="black"),
+    axis_line=gg.element_blank(),
+    plot_title=gg.element_text(size=16),
+    strip_background=gg.element_blank(),
+    strip_text=gg.element_text(size=16),
+)
+tab10 = [mcolors.to_hex(c) for c in plt.cm.tab10.colors]
+act_cols = {"active": tab10[1], "quiet": tab10[2]}
+step = "15_active_quiet"
+resdir, figdir = f"{step}/outputs/files", f"{step}/outputs/figures"
+os.makedirs(resdir, exist_ok=True)
+os.makedirs(figdir, exist_ok=True)
+inference = DefaultInference(n_cpus=16)
+min_cells, min_per_group, n_perm = 20, 3, 50
+sex_genes = ["XIST", "TSIX", "RPS4Y1", "DDX3Y", "UTY", "KDM5D", "EIF1AY", "USP9Y", "ZFY", "NLGN4Y", "TXLNGY"]
+```
+
+# Biopsies
+
+Pre-colectomy biopsies (all sigmoid). The non-inflamed biopsy of a visit that also has an inflamed one is left out (it shares the visit's albumin and Mayo; KS2110_T1_2 is quiet, KS2102_T3_2 mixed).
+
+```{python}
+clin = pd.read_csv("../../KKIK_crossmodalities/metadata/KKIK_samples_all_modalities.csv")
+clin = clin[clin["modality"] == "scRNAseq_PARSE"].copy()
+clin["sample"] = clin["sample_id"].replace({"KS2015_T3_1": "KS2015_T3"})  # Parse sample name
+clin = clin.set_index("sample")
+clin["Mayo"] = pd.to_numeric(clin["endo_desc_sigmoid"], errors="coerce")
+clin["activity"] = np.select([(clin["Mayo"] >= 2) & (clin["albumin"] < 35), (clin["Mayo"] <= 1) & (clin["albumin"] >= 35)],
+                             ["active", "quiet"], "mixed")
+
+adata = sc.read_h5ad("7_merge/outputs/files/sc.h5ad")
+biopsies = clin.index[~clin["colectomy_specimen_master"] & ~clin["after_colectomy"]].intersection(adata.obs["sample"].unique())
+assert (clin.loc[biopsies, "region"] == "sigmoid_colon").all()
+mixed = clin.loc[biopsies].groupby(["patient_id", "visit_date"])["inflammation"].transform("nunique") > 1
+paired_non_inflamed = biopsies[(mixed & (clin.loc[biopsies, "inflammation"] == "non_inflamed")).values]
+used = [s for s in biopsies if clin.loc[s, "activity"] != "mixed" and s not in paired_non_inflamed]
+cols = ["patient_id", "sex", "inflammation", "Mayo", "albumin", "on_iv_betapred_at_collection", "activity"]
+clin.loc[used, cols].sort_values(["activity", "patient_id"])
+```
+
+```{python}
+pd.crosstab(clin.loc[used, "activity"], [clin.loc[used, "sex"], clin.loc[used, "patient_id"]])
+```
+
+# Pseudobulk and differential expression
+
+Pseudobulk (sum of counts) per biopsy for each compartment (`cell_type_1`) and each `cell_type_2` with at least `{python} min_per_group` biopsies per class (≥ 20 cells and 1,000 counts per pseudobulk). Gene filtering as in `10_programs` (`filter_by_expr`, `filter_by_prop`); immunoglobulin genes removed outside plasma cells. PyDESeq2 `~ activity` (active vs quiet), Wald test, BH.
+
+```{python}
+adata = adata[adata.obs["sample"].isin(used)].copy()
+adata.X = adata.layers["counts"].copy()
+adata.obs = adata.obs.join(clin[["activity", "sex"]], on="sample")
+ig = re.compile(r"^(IG[HKL][VDJC]|IGH[AGMDE]\d?$|JCHAIN$)")
+units = {c: ("cell_type_1", c) for c in ["Epithelial", "Stromal", "Immune"]}
+units |= {c: ("cell_type_2", c) for c in sorted(adata.obs["cell_type_2"].astype(str).unique())}
+
+
+def make_pb(col, val):
+    pb = dc.pp.pseudobulk(adata[adata.obs[col] == val], sample_col="sample", groups_col=None, mode="sum")
+    dc.pp.filter_samples(pb, min_cells=min_cells, min_counts=1000)
+    if pb.n_obs == 0 or pb.obs["activity"].value_counts().reindex(["active", "quiet"]).fillna(0).min() < min_per_group:
+        return None
+    if not str(val).startswith("PC_") and val != "Immune":
+        pb = pb[:, [g for g in pb.var_names if not ig.match(g)]].copy()
+    dc.pp.filter_by_expr(pb, group="activity", min_count=10, min_total_count=15, large_n=10, min_prop=0.7)
+    dc.pp.filter_by_prop(pb, min_prop=0.1, min_smpls=2)
+    return pb
+
+
+def deseq(pb, labels=None):
+    sub = pb.copy()
+    if labels is not None:
+        sub.obs["activity"] = labels
+    sub.obs["activity"] = pd.Categorical(sub.obs["activity"].astype(str), ["quiet", "active"])
+    dds = DeseqDataSet(adata=sub, design="~activity", refit_cooks=True, inference=inference, quiet=True)
+    dds.deseq2()
+    st = DeseqStats(dds, contrast=["activity", "active", "quiet"], inference=inference, quiet=True)
+    st.summary()
+    return st.results_df.sort_values("pvalue")
+
+
+pbs, results, design = {}, {}, []
+for u, (col, val) in units.items():
+    pb = make_pb(col, val)
+    if pb is None:
+        continue
+    pbs[u] = pb
+    res = deseq(pb)
+    res.to_csv(f"{resdir}/deseq2_{u}.csv")
+    results[u] = res
+    vc = pb.obs["activity"].value_counts()
+    design.append({"unit": u, "level": col, "active": vc.get("active", 0), "quiet": vc.get("quiet", 0), "genes": pb.n_vars,
+                   "padj < 0.1": int((res["padj"] < 0.1).sum()), "padj < 0.05": int((res["padj"] < 0.05).sum()),
+                   "sex genes padj < 0.1": ", ".join(res.index[(res["padj"] < 0.1) & res.index.isin(sex_genes)]),
+                   "HLA genes padj < 0.1": int(((res["padj"] < 0.1) & res.index.str.startswith("HLA-")).sum())})
+design = pd.DataFrame(design)
+design.to_csv(f"{resdir}/design_and_counts.csv", index=False)
+design
+```
+
+p-value histograms: a flat histogram means no signal; a peak near 0 means genes differ between the classes (whatever the cause).
+
+```{python}
+#| fig-width: 18
+#| fig-height: 10
+d = pd.concat({u: r[["pvalue"]] for u, r in results.items()}, names=["unit", "gene"]).reset_index().dropna()
+d["unit"] = pd.Categorical(d["unit"], list(results))
+p = (gg.ggplot(d, gg.aes("pvalue"))
+     + gg.geom_histogram(binwidth=0.05, boundary=0, fill="grey", color="white")
+     + gg.facet_wrap("unit", scales="free_y", ncol=5)
+     + gg.labs(x="p value (active vs quiet)", y="genes")
+     + gg.theme_bw() + my_theme + gg.theme(figure_size=(18, 10), strip_text=gg.element_text(size=13)))
+p.save(f"{figdir}/pvalue_histograms.pdf", verbose=False)
+p
+```
+
+```{python}
+#| fig-width: 20
+#| fig-height: 12
+vol = pd.concat(results, names=["unit", "gene"]).reset_index()
+vol["unit"] = pd.Categorical(vol["unit"], list(results))
+vol["class"] = np.select([vol["gene"].isin(sex_genes), vol["padj"] < 0.1], ["sex chromosome", "padj < 0.1"], "n.s.")
+vol["mlog10p"] = -np.log10(vol["pvalue"])
+lab = vol[vol["padj"] < 0.1].sort_values("pvalue").groupby("unit", observed=True).head(8)
+p = (gg.ggplot(vol, gg.aes("log2FoldChange", "mlog10p", color="class"))
+     + gg.geom_point(size=1, alpha=0.6)
+     + gg.geom_text(gg.aes(label="gene"), data=lab, size=8, color="black", adjust_text={"arrowprops": {"arrowstyle": "-", "lw": 0.3}})
+     + gg.scale_color_manual(values={"n.s.": "lightgrey", "padj < 0.1": tab10[3], "sex chromosome": tab10[4]})
+     + gg.facet_wrap("unit", scales="free", ncol=5)
+     + gg.labs(x="log2 fold change (active vs quiet)", y="-log10 p", color="")
+     + gg.theme_bw() + my_theme + gg.theme(figure_size=(20, 12), strip_text=gg.element_text(size=13)))
+p.save(f"{figdir}/volcano.pdf", verbose=False)
+p
+```
+
+Top genes per unit (padj < 0.1, up to 25 each way):
+
+```{python}
+top = pd.concat({u: pd.concat([r[(r["padj"] < 0.1) & (r["log2FoldChange"] > 0)].head(25), r[(r["padj"] < 0.1) & (r["log2FoldChange"] < 0)].head(25)])
+                 for u, r in results.items()}, names=["unit", "gene"])
+top.to_csv(f"{resdir}/deseq2_significant.csv")
+top.groupby("unit", observed=True).apply(lambda d: pd.Series({
+    "up in active": ", ".join(d.index.get_level_values("gene")[d["log2FoldChange"] > 0]),
+    "down in active": ", ".join(d.index.get_level_values("gene")[d["log2FoldChange"] < 0])}))
+```
+
+# Positive control: inflammation genes and gene sets
+
+Known UC inflammation genes (inflamed epithelium, inflammatory fibroblasts, neutrophil / myeloid and interferon response genes). Wald statistic of active vs quiet where the gene was tested; `*` padj < 0.1. They are expected to be higher in active biopsies.
+
+```{python}
+#| fig-width: 16
+#| fig-height: 9
+infl_genes = ["DUOX2", "DUOXA2", "LCN2", "PI3", "REG1A", "REG4", "NOS2", "SAA1", "IDO1", "CEACAM6", "TNIP3", "CXCL1", "CXCL8",
+              "S100A8", "S100A9", "IL1B", "CHI3L1", "MMP3", "IL11", "TNFRSF11B", "PDPN", "WNT5A", "SELE", "STAT1", "GBP1", "CXCL9", "CXCL10"]
+d = pd.concat({u: r.reindex(infl_genes)[["stat", "padj"]] for u, r in results.items()}, names=["unit", "gene"]).reset_index().dropna(subset=["stat"])
+d["label"] = np.where(d["padj"] < 0.1, "*", "")
+d["unit"] = pd.Categorical(d["unit"], list(results)[::-1])
+d["gene"] = pd.Categorical(d["gene"], infl_genes)
+lim = min(d["stat"].abs().max(), 6)
+p = (gg.ggplot(d, gg.aes("gene", "unit", fill="stat"))
+     + gg.geom_tile(color="white")
+     + gg.geom_text(gg.aes(label="label"), size=14, va="center")
+     + gg.scale_fill_gradient2(low=tab10[0], mid="white", high=tab10[3], limits=(-lim, lim), oob=squish)
+     + gg.labs(x="", y="", fill="Wald stat\nactive vs quiet")
+     + gg.theme_bw() + my_theme + gg.theme(figure_size=(16, 9), axis_text_x=gg.element_text(rotation=60, ha="right")))
+p.save(f"{figdir}/inflammation_genes.pdf", verbose=False)
+p
+```
+
+Gene set activity of the Wald statistics (ULM): PROGENy (top 500 genes) and the MSigDB hallmarks most related to inflammation. Genes are not independent, so these p values are optimistic; the direction is the readout. `*` padj < 0.05 (BH within unit and resource).
+
+```{python}
+#| fig-width: 18
+#| fig-height: 10
+progeny = dc.op.progeny(organism="human", top=500)
+hallmark = dc.op.hallmark(organism="human")
+hm_keep = ["INFLAMMATORY_RESPONSE", "TNFA_SIGNALING_VIA_NFKB", "INTERFERON_GAMMA_RESPONSE",
+           "INTERFERON_ALPHA_RESPONSE", "IL6_JAK_STAT3_SIGNALING", "ALLOGRAFT_REJECTION",
+           "COMPLEMENT", "HYPOXIA", "E2F_TARGETS", "OXIDATIVE_PHOSPHORYLATION", "EPITHELIAL_MESENCHYMAL_TRANSITION"]
+hallmark = hallmark[hallmark["source"].isin(hm_keep)]
+assert hallmark["source"].nunique() == len(hm_keep)
+rows = []
+for u, r in results.items():
+    mat = r[["stat"]].dropna().T.rename(index={"stat": u})
+    for name, net in [("PROGENy", progeny), ("hallmark", hallmark)]:
+        try:
+            es, pv = dc.mt.ulm(data=mat, net=net, tmin=5)
+        except AssertionError:  # no gene set with >= 5 tested genes in this unit
+            continue
+        rows.append(pd.DataFrame({"unit": u, "resource": name, "set": es.columns, "score": es.iloc[0].values, "p": pv.iloc[0].values}))
+gs = pd.concat(rows)
+gs["padj"] = gs.groupby(["unit", "resource"])["p"].transform(stats.false_discovery_control)
+gs.to_csv(f"{resdir}/gene_set_activity.csv", index=False)
+gs["set"] = gs["set"].str.replace("", "")
+gs["label"] = np.where(gs["padj"] < 0.05, "*", "")
+gs["unit"] = pd.Categorical(gs["unit"], list(results)[::-1])
+lim = min(gs["score"].abs().max(), 8)
+p = (gg.ggplot(gs, gg.aes("set", "unit", fill="score"))
+     + gg.geom_tile(color="white")
+     + gg.geom_text(gg.aes(label="label"), size=14, va="center")
+     + gg.facet_wrap("resource", scales="free_x")
+     + gg.scale_fill_gradient2(low=tab10[0], mid="white", high=tab10[3], limits=(-lim, lim), oob=squish)
+     + gg.labs(x="", y="", fill="ULM score\n(active > quiet)")
+     + gg.theme_bw() + my_theme + gg.theme(figure_size=(18, 10), axis_text_x=gg.element_text(rotation=60, ha="right", size=12)))
+p.save(f"{figdir}/gene_set_activity.pdf", verbose=False)
+p
+```
+
+# Glucocorticoid response
+
+Active biopsies come from hospitalised patients, often on corticosteroids. The cross-modality table records only IV Betapred at collection (2 of the 5 active biopsies; missing for KS2110 and KS2208), not other corticosteroids or endogenous cortisol. Classic glucocorticoid target genes (FKBP5, TSC22D3 / GILZ, DDIT4 / REDD1, ZBTB16, PER1, KLF9) are used as a readout of glucocorticoid exposure in the tissue. Glucocorticoids repress NF-κB / TNFα signalling, most strongly in immune cells, so exposure could explain lower inflammatory pathway activity in the immune cells of active biopsies.
+
+Wald statistic of active vs quiet for the glucocorticoid target genes (where tested; `*` padj < 0.1):
+
+```{python}
+#| fig-width: 10
+#| fig-height: 8
+gc_genes = ["FKBP5", "TSC22D3", "DDIT4", "ZBTB16", "PER1", "KLF9"]
+d = pd.concat({u: r.reindex(gc_genes)[["stat", "padj"]] for u, r in results.items()}, names=["unit", "gene"]).reset_index().dropna(subset=["stat"])
+d["label"] = np.where(d["padj"] < 0.1, "*", "")
+d["unit"] = pd.Categorical(d["unit"], list(results)[::-1])
+d["gene"] = pd.Categorical(d["gene"], gc_genes)
+lim = min(d["stat"].abs().max(), 6)
+p = (gg.ggplot(d, gg.aes("gene", "unit", fill="stat"))
+     + gg.geom_tile(color="white")
+     + gg.geom_text(gg.aes(label="label"), size=14, va="center")
+     + gg.scale_fill_gradient2(low=tab10[0], mid="white", high=tab10[3], limits=(-lim, lim), oob=squish)
+     + gg.labs(x="", y="", fill="Wald stat\nactive vs quiet")
+     + gg.theme_bw() + my_theme + gg.theme(figure_size=(10, 8), axis_text_x=gg.element_text(rotation=45, ha="right")))
+p.save(f"{figdir}/glucocorticoid_genes.pdf", verbose=False)
+p
+```
+
+**Glucocorticoid score per biopsy**: pseudobulk of all genes per biopsy and compartment (or plasma cells / T cells), log-normalised (counts per million), each target gene z-scored across biopsies, mean over the genes. Shape: IV Betapred at collection.
+
+```{python}
+#| fig-width: 16
+#| fig-height: 6
+gc_units = {"Epithelial": ("cell_type_1", "Epithelial"), "Stromal": ("cell_type_1", "Stromal"), "Immune": ("cell_type_1", "Immune"),
+            "Plasma cells": ("cell_type_2", ["PC_IgA", "PC_IgG", "PC_IgM"]), "T_ILC_NK": ("cell_type_2", ["T_ILC_NK"])}
+rows, lognorm_pb = [], {}
+for u, (col, val) in gc_units.items():
+    m = adata.obs[col].isin(val if isinstance(val, list) else [val])
+    pb = dc.pp.pseudobulk(adata[m], sample_col="sample", groups_col=None, mode="sum")
+    dc.pp.filter_samples(pb, min_cells=min_cells, min_counts=1000)
+    x = pb.to_df()
+    x = np.log1p(x.div(x.sum(1), axis=0) * 1e6)
+    lognorm_pb[u] = x
+    g = [g_ for g_ in gc_genes if g_ in x.columns and x[g_].std() > 0]
+    rows.append(pd.DataFrame({"unit": u, "gc_score": ((x[g] - x[g].mean()) / x[g].std()).mean(1)}))
+gcs = pd.concat(rows).join(clin[["patient_id", "activity", "on_iv_betapred_at_collection"]])
+gcs["iv_betapred"] = gcs["on_iv_betapred_at_collection"].map({True: "yes", False: "no"}).fillna("not recorded")
+gcs["unit"] = pd.Categorical(gcs["unit"], list(gc_units))
+gcs.reset_index(names="sample").to_csv(f"{resdir}/glucocorticoid_score.csv", index=False)
+p = (gg.ggplot(gcs, gg.aes("activity", "gc_score"))
+     + gg.geom_boxplot(outlier_shape="", width=0.5)
+     + gg.geom_jitter(gg.aes(color="activity", shape="iv_betapred"), width=0.12, height=0, size=4)
+     + gg.facet_wrap("unit", nrow=1)
+     + gg.scale_color_manual(values=act_cols, guide=None)
+     + gg.scale_shape_manual(values={"yes": "^", "no": "o", "not recorded": "s"})
+     + gg.labs(x="", y="glucocorticoid score (mean z)", shape="IV Betapred")
+     + gg.theme_bw() + my_theme + gg.theme(figure_size=(16, 6)))
+p.save(f"{figdir}/glucocorticoid_score.pdf", verbose=False)
+p
+```
+
+```{python}
+gcs.reset_index(names="sample").pivot_table(index=["activity", "patient_id", "sample"], columns="unit", values="gc_score", observed=True).round(2)
+```
+
+Glucocorticoid score against PROGENy NF-κB and TNFα activity (ULM on the same log-normalised pseudobulks) across the 12 biopsies (Spearman; descriptive, biopsies of a patient are not independent). If glucocorticoids explain the lower NF-κB / TNFα in the immune cells of active biopsies, the correlation should be negative there.
+
+```{python}
+#| fig-width: 16
+#| fig-height: 7
+rows = []
+for u, x in lognorm_pb.items():
+    acts, _ = dc.mt.ulm(data=x, net=progeny, tmin=5)
+    for pw in ["NFkB", "TNFa"]:
+        d = acts[[pw]].rename(columns={pw: "activity_score"}).join(gcs.loc[gcs["unit"] == u, ["gc_score", "activity"]])
+        rho, pv = stats.spearmanr(d["gc_score"], d["activity_score"])
+        rows.append(d.assign(unit=u, pathway=pw, panel=f"{u} | {pw}\nrho {rho:.2f}, p {pv:.2g}"))
+d = pd.concat(rows)
+d["panel"] = pd.Categorical(d["panel"], [p_ for pw in ["NFkB", "TNFa"] for u in gc_units for p_ in d.loc[(d["unit"] == u) & (d["pathway"] == pw), "panel"].unique()])
+p = (gg.ggplot(d, gg.aes("gc_score", "activity_score", color="activity"))
+     + gg.geom_point(size=3)
+     + gg.facet_wrap("panel", nrow=2, scales="free")
+     + gg.scale_color_manual(values=act_cols)
+     + gg.labs(x="glucocorticoid score", y="PROGENy activity (ULM)", color="")
+     + gg.theme_bw() + my_theme + gg.theme(figure_size=(16, 7), strip_text=gg.element_text(size=12)))
+p.save(f"{figdir}/glucocorticoid_vs_nfkb_tnfa.pdf", verbose=False)
+p
+```
+
+# Permutation null
+
+For each compartment, the DESeq2 model is refitted on `{python} n_perm` random relabellings of the same biopsies with the same group sizes. The observed number of genes at padj < 0.1 and the score of HALLMARK_INFLAMMATORY_RESPONSE / TNFA_SIGNALING_VIA_NFKB are compared with the null distributions. Random relabellings keep the patient structure of the biopsies, so the null includes the DE that patient differences alone produce for an arbitrary grouping of these biopsies; a few relabellings coincide with the true one or split the same patients and are kept.
+
+```{python}
+rng = np.random.default_rng(0)
+hm2 = hallmark[hallmark["source"].isin(["INFLAMMATORY_RESPONSE", "TNFA_SIGNALING_VIA_NFKB"])]
+null = []
+for u in ["Epithelial", "Stromal", "Immune"]:
+    if u not in pbs:
+        continue
+    lab0 = pbs[u].obs["activity"].astype(str).values
+    for i in range(n_perm + 1):
+        lab = lab0 if i == 0 else rng.permutation(lab0)
+        r = results[u] if i == 0 else deseq(pbs[u], lab)
+        es, _ = dc.mt.ulm(data=r[["stat"]].dropna().T, net=hm2, tmin=5)
+        null.append({"unit": u, "perm": i, "observed": i == 0, "n_de": int((r["padj"] < 0.1).sum()),
+                     "same_as_observed": bool((lab == lab0).all()),
+                     **{k.replace("", ""): v for k, v in es.iloc[0].items()}})
+null = pd.DataFrame(null)
+null.to_csv(f"{resdir}/permutation_null.csv", index=False)
+summ = []
+for u, d in null.groupby("unit"):
+    obs, perm = d[d["observed"]].iloc[0], d[~d["observed"]]
+    summ.append({"unit": u, "DE genes observed": obs["n_de"], "DE genes null median": perm["n_de"].median(),
+                 "p (DE genes)": (1 + (perm["n_de"] >= obs["n_de"]).sum()) / (1 + len(perm)),
+                 **{f"{k} observed": obs[k] for k in ["INFLAMMATORY_RESPONSE", "TNFA_SIGNALING_VIA_NFKB"]},
+                 **{f"p ({k})": (1 + (perm[k] >= obs[k]).sum()) / (1 + len(perm)) for k in ["INFLAMMATORY_RESPONSE", "TNFA_SIGNALING_VIA_NFKB"]}})
+pd.DataFrame(summ).round(3)
+```
+
+```{python}
+#| fig-width: 16
+#| fig-height: 9
+d = null.melt(id_vars=["unit", "perm", "observed"], value_vars=["n_de", "INFLAMMATORY_RESPONSE", "TNFA_SIGNALING_VIA_NFKB"], var_name="readout")
+p = (gg.ggplot(d[~d["observed"]], gg.aes("value"))
+     + gg.geom_histogram(bins=20, fill="grey", color="white")
+     + gg.geom_vline(gg.aes(xintercept="value"), data=d[d["observed"]], color=tab10[3], size=1)
+     + gg.facet_grid("unit ~ readout", scales="free")
+     + gg.labs(x="value (red: active vs quiet; grey: random relabellings)", y="relabellings")
+     + gg.theme_bw() + my_theme + gg.theme(figure_size=(16, 9), strip_text=gg.element_text(size=13)))
+p.save(f"{figdir}/permutation_null.pdf", verbose=False)
+p
+```
+
+# Session info
+
+```{python}
+session_info.show()
+```

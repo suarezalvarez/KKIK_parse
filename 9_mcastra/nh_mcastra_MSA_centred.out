@@ -1,0 +1,62 @@
+Tue Dec 15 03:45:32 PM CET 2026
+== 9_mcastra_MSA_centred
+
+Starting kkik_parse kernel...[IPKernelApp] WARNING | Kernel is running over TCP without encryption. All communication (including code and outputs) is sent in plain text and is susceptible to eavesdropping. Use IPC transport or launch with kernel manager-provisioned CurveZMQ keys to enable transport encryption.
+Done
+
+Executing '9_mcastra_MSA_centred.quarto_ipynb'
+  Cell 1/25: ''...Done
+  Cell 2/25: ''...Done
+  Cell 3/25: ''...Done
+  Cell 4/25: ''...Done
+  Cell 5/25: ''...Done
+  Cell 6/25: ''...Done
+  Cell 7/25: ''...Done
+  Cell 8/25: ''...Done
+  Cell 9/25: ''...Done
+  Cell 10/25: ''...Done
+  Cell 11/25: ''...Done
+  Cell 12/25: ''...Done
+  Cell 13/25: ''...Done
+  Cell 14/25: ''...Done
+  Cell 15/25: ''...Done
+  Cell 16/25: ''...Done
+  Cell 17/25: ''...Done
+  Cell 18/25: ''...Done
+  Cell 19/25: ''...Done
+  Cell 20/25: ''...Done
+  Cell 21/25: ''...Done
+  Cell 22/25: ''...Done
+  Cell 23/25: ''...Done
+  Cell 24/25: ''...Done
+  Cell 25/25: ''...Done
+
+[1mpandoc [22m
+  to: html
+  output-file: 9_mcastra_MSA_centred.html
+  standalone: true
+  embed-resources: true
+  section-divs: true
+  html-math-method: mathjax
+  wrap: none
+  default-image-extension: png
+  toc: true
+  variables: {}
+  
+[1mmetadata[22m
+  document-css: false
+  link-citations: true
+  date-format: long
+  lang: en
+  engines:
+    - path: /home/marsua/minstallation/miniforge3/share/quarto/extension-subtrees/julia-engine/_extensions/julia-engine/julia-engine.js
+  title: MOFA-FLEX manual exploration (horseshoe, K = 10), views and clinical values centred per patient
+  author: Martín Suárez Álvarez
+  date: today
+  jupyter: kkik_parse
+  theme: minty
+  
+Output created: 9_mcastra_MSA_centred.html
+
+EXIT: 0
+Tue Dec 15 04:26:58 PM CET 2026

@@ -1,0 +1,460 @@
+---
+title: "TAURUS cNMF gene expression programmes scored in the Parse cohort"
+author: "Martín Suárez Álvarez"
+date: today
+format:
+    html:
+        embed-resources: true
+        code-fold: true
+        theme: minty
+        toc: true
+jupyter: kkik_parse
+---
+
+# Pre
+
+::: {.callout-note}
+Render from the project root after `7_merge` and `13_B_plasma`:
+
+```bash
+setsid nohup bash 14_taurus_geps/run_taurus_geps.sh > 14_taurus_geps/nh_taurus_geps.out 2>&1 & disown
+```
+:::
+
+The gene expression programmes (GEPs) of the TAURUS anti-TNF atlas (Thomas et al., Nat Immunol 2024; supplementary table 7, `41590_2024_1994_MOESM7_ESM.xlsx`) were learned with cNMF per cell category in about 1 million cells from 216 samples. The table gives the top 150 genes per GEP (ranked by the coefficient of a regression of z-scored expression on GEP usage, no weights), the inflamed vs non-inflamed test of each immune / stromal GEP in UC (`UC_I_NI_GEP`: mixed model adjusted for age, sex, site, treatment, disease duration, patient random effect) and the **hub** of each GEP (groups of GEPs whose usage correlates across samples; 6 hubs in UC).
+
+The full models (gene spectra) are not published, so the GEPs are scored here as **gene modules**: the programmes are defined outside these data, so testing them against albumin and Mayo is not circular.
+
+1. **Programme table**: gene symbols updated with HGNC, technical and small-intestine programmes removed, coverage in Parse.
+2. **Scoring**: `sc.tl.score_genes` per cell within the matching Parse cells (top 50 genes; top 100 as sensitivity), mean per biopsy and category (≥ 20 cells); hub scores = mean of the z-scored GEP scores of the hub.
+3. **Positive control**: inflamed vs non-inflamed in the Parse biopsies, compared with the TAURUS UC result.
+4. **Clinical**: repeated-measures correlation (rmcorr) of hub and GEP scores with albumin, sigmoid Mayo and days from admission. Primary test: **Hub_1** (the TAURUS inflammation hub) against albumin and Mayo.
+5. Links to earlier results: immune CLR PC1 (`8_composition`) and the B / plasma cell states (`13_B_plasma`).
+
+```{python}
+import os
+import re
+import warnings
+
+warnings.filterwarnings("ignore")
+import matplotlib.colors as mcolors
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+import plotnine as gg
+import scanpy as sc
+import session_info
+import statsmodels.formula.api as smf
+from scipy import stats
+
+plt.rcParams["font.sans-serif"] = "Nimbus sans"
+my_theme = gg.theme(
+    text=gg.element_text(family="Nimbus sans"),
+    panel_grid_major=gg.element_blank(),
+    panel_grid_minor=gg.element_blank(),
+    panel_border=gg.element_rect(color="black", fill="none", size=0.5 * 72.27 / 25.4),
+    panel_background=gg.element_blank(),
+    legend_text=gg.element_text(size=16),
+    legend_title=gg.element_text(size=16),
+    axis_title=gg.element_text(size=16),
+    axis_text=gg.element_text(size=16, color="black"),
+    axis_line=gg.element_blank(),
+    plot_title=gg.element_text(size=16),
+    strip_background=gg.element_blank(),
+    strip_text=gg.element_text(size=16),
+)
+tab10 = [mcolors.to_hex(c) for c in plt.cm.tab10.colors]
+cond_cols = {"inflamed": tab10[3], "non_inflamed": tab10[0]}
+step = "14_taurus_geps"
+resdir, figdir = f"{step}/outputs/files", f"{step}/outputs/figures"
+os.makedirs(resdir, exist_ok=True)
+os.makedirs(figdir, exist_ok=True)
+supp = "41590_2024_1994_MOESM7_ESM.xlsx"
+min_cells = 20
+```
+
+# Programme table
+
+```{python}
+adata = sc.read_h5ad("7_merge/outputs/files/sc.h5ad")
+adata.X = adata.layers["lognorm"]
+parse_genes = set(adata.var_names)
+
+# HGNC previous / alias symbols -> current symbol present in Parse
+hgnc = pd.read_csv(f"{step}/data/hgnc_complete_set.txt", sep="\t", usecols=["symbol", "alias_symbol", "prev_symbol"], dtype=str)
+old2new = {}
+for col in ["prev_symbol", "alias_symbol"]:  # previous symbols take priority
+    for sym, olds in hgnc.dropna(subset=[col])[["symbol", col]].itertuples(index=False):
+        if sym in parse_genes:
+            for o in olds.split("|"):
+                old2new.setdefault(o, sym)
+
+xl = pd.ExcelFile(supp)
+rows = []
+for s in [s for s in xl.sheet_names if s.endswith("_cNMF_topgenes")]:
+    d = pd.read_excel(xl, s)
+    for gep in d.columns:
+        for i, g in enumerate(d[gep].dropna().astype(str)):
+            rows.append({"category": s.split("_")[0], "GEP": gep, "rank": i + 1, "gene_taurus": g})
+genes = pd.DataFrame(rows)
+genes["gene"] = [g if g in parse_genes else old2new.get(g) for g in genes["gene_taurus"]]
+technical = re.compile(r"^(MT-|RP[SL]\d|RPLP|HIST|H[1-4]|MALAT1|A[CLPF]\d{6}\.\d|Z\d{5}\.\d|LINC)")
+genes["technical"] = genes["gene_taurus"].str.match(technical)
+genes.to_csv(f"{resdir}/gep_genes.csv", index=False)
+print(f"{genes['GEP'].nunique()} GEPs; gene symbols renamed with HGNC: {int(((~genes['gene_taurus'].isin(parse_genes)) & genes['gene'].notna()).sum())}; "
+      f"not found in Parse: {int(genes['gene'].isna().sum())} of {len(genes)}")
+```
+
+UC inflamed vs non-inflamed test and hub of each GEP (`UC_I_NI_GEP`). The estimate is negative for every GEP called "Positive": the factor levels are in alphabetical order (Inflamed is the reference), so the estimate is non-inflamed minus inflamed and **"Positive" = higher in inflamed**. Below, `taurus_t` is the t value with the sign flipped (positive = higher in inflamed).
+
+```{python}
+uc = pd.read_excel(xl, "UC_I_NI_GEP").rename(columns={"programme": "GEP", "Hub": "hub", "Status": "taurus_status", "adjusted_p_val": "taurus_padj"})
+uc["taurus_t"] = -uc["t value"]
+assert (uc.loc[uc["taurus_status"] == "Positive", "taurus_t"] > 0).all() and (uc.loc[uc["taurus_status"] == "Negative", "taurus_t"] < 0).all()
+pd.crosstab(uc["hub"], uc["taurus_status"]).assign(cell_types=uc.groupby("hub")["compartment"].nunique())
+```
+
+GEPs left out of the scoring:
+
+- **technical**: at least 5 of the top 10 genes are mitochondrial, ribosomal, histone, unnamed clone or lincRNA genes (most of these are not in the Parse object at all);
+- **small intestine**: all ileal epithelial GEPs and the colonic Paneth-like (pCE23, DEFA5/6) and enterocyte (pCE24, APOA4/APOB) GEPs, since all Parse biopsies are sigmoid;
+- **artefact**: pB04 (CD3D/CD3E in B cells: T cell doublets) and pCE16 (IGKC/IGHG1/JCHAIN in epithelium: ambient plasma cell RNA);
+- **low coverage**: fewer than 25 of the top 50 genes (35 of the top 100 for the sensitivity set) found in Parse after removing technical genes.
+
+The technical genes of the remaining GEPs are removed from their gene sets.
+
+```{python}
+def gene_set(g, n):
+    top = g[(g["rank"] <= n) & ~g["technical"]]
+    return list(dict.fromkeys(top["gene"].dropna()))
+
+
+manual = {"pB04": "artefact (T cell doublets)", "pCE16": "artefact (ambient Ig)", "pCE23": "small intestine (Paneth-like)",
+          "pCE24": "small intestine (enterocyte)"}
+gep = []
+for (cat, g_), g in genes.groupby(["category", "GEP"], sort=False):
+    reason = ("small intestine" if cat == "IlealEpi" else manual.get(g_) or
+              ("technical" if g.loc[g["rank"] <= 10, "technical"].sum() >= 5 else None))
+    s50, s100 = gene_set(g, 50), gene_set(g, 100)
+    if reason is None and len(s50) < 25:
+        reason = "low coverage"
+    gep.append({"category": cat, "GEP": g_, "top_genes": ", ".join(g["gene_taurus"].head(8)), "n50": len(s50), "n100": len(s100),
+                "dropped": reason, "set50": s50, "set100": s100 if len(s100) >= 35 else None})
+gep = pd.DataFrame(gep).merge(uc[["GEP", "hub", "taurus_status", "taurus_t", "taurus_padj"]], on="GEP", how="left")
+gep.drop(columns=["set50", "set100"]).to_csv(f"{resdir}/gep_table.csv", index=False)
+print(gep.groupby("category")["dropped"].apply(lambda s: f"{s.isna().sum()} kept / {len(s)}").to_string())
+gep.loc[gep["dropped"].notna(), ["category", "GEP", "dropped", "n50", "top_genes"]]
+```
+
+# Scoring
+
+TAURUS categories and the Parse cells they are scored in. `sc.tl.score_genes` is run within the cells of each category (control genes are drawn from expression bins of those cells), on log-normalised counts. ILC3, mast cells, glia and smooth muscle cells have no matching category.
+
+```{python}
+ct2, ct3 = adata.obs["cell_type_2"].astype(str), adata.obs["cell_type_3"].astype(str)
+categories = {
+    "Bcell": ct2 == "B_cells",
+    "Plasma": ct2.str.startswith("PC_"),
+    "CD4T": ct3.isin(["T_CD4", "T_Treg", "T_naive_CM"]),
+    "CD8T": ct3 == "T_CD8_NK",
+    "Monomacro": ct2 == "Myeloid",
+    "Fibperi": ct2.isin(["Fibroblasts", "Pericytes"]),
+    "Vasc": ct2.isin(["Endothelial_cells", "Lymphatic_endothelium"]),
+    "ColonicEpi": adata.obs["cell_type_1"] == "Epithelial",
+}
+pd.DataFrame({"cells": {c: int(m.sum()) for c, m in categories.items()},
+              "Parse cell types": {c: ", ".join(sorted(set(np.where(c in ["CD4T", "CD8T"], ct3, ct2)[m.values]))) for c, m in categories.items()}})
+```
+
+```{python}
+kept = gep[gep["dropped"].isna()]
+cell_scores, sample_scores, depth = {}, [], []
+for cat, mask in categories.items():
+    sub = adata[mask.values].copy()
+    cols = {}
+    for _, r in kept[kept["category"] == cat].iterrows():
+        for n in (50, 100):
+            if r[f"set{n}"] is None:
+                continue
+            sc.tl.score_genes(sub, r[f"set{n}"], score_name="s", ctrl_size=50, n_bins=25, use_raw=False, random_state=0)
+            cols[(r["GEP"], n)] = sub.obs["s"].values
+    s = pd.DataFrame(cols, index=sub.obs_names)
+    cell_scores[cat] = s
+    ok = sub.obs.groupby("sample", observed=True).size().pipe(lambda x: x[x >= min_cells]).index
+    m = s.groupby(sub.obs["sample"].values).mean().loc[ok]
+    m.columns = pd.MultiIndex.from_tuples(m.columns, names=["GEP", "n"])
+    sample_scores.append(m.stack("GEP", future_stack=True).reset_index(names=["sample", "GEP"]).assign(category=cat))
+    depth.append(sub.obs.groupby("sample", observed=True)["total_counts"].median().loc[ok].rename("median_counts").to_frame().assign(category=cat))
+scores = pd.concat(sample_scores).rename(columns={50: "score50", 100: "score100"})
+depth = pd.concat(depth).reset_index()
+scores = scores.merge(depth, on=["sample", "category"])
+scores.to_csv(f"{resdir}/gep_scores_per_sample.csv", index=False)
+scores.groupby("category")["sample"].nunique().rename("samples with >= 20 cells").to_frame().T
+```
+
+# Clinical data and biopsies
+
+```{python}
+clin = pd.read_csv("../../KKIK_crossmodalities/metadata/KKIK_samples_all_modalities.csv")
+clin = clin[clin["modality"] == "scRNAseq_PARSE"].copy()
+clin["sample"] = clin["sample_id"].replace({"KS2015_T3_1": "KS2015_T3"})  # Parse sample name
+clin = clin.set_index("sample")
+clin["Mayo"] = pd.to_numeric(clin["endo_desc_sigmoid"], errors="coerce")
+clin["days"] = (pd.to_datetime(clin["visit_date"]) - pd.to_datetime(clin["baseline_date"])).dt.days
+clin["patient_id"] = clin["patient_id"].astype(str)
+biopsies = clin.index[~clin["colectomy_specimen_master"] & ~clin["after_colectomy"]].intersection(adata.obs["sample"].unique())
+assert (clin.loc[biopsies, "region"] == "sigmoid_colon").all()
+mixed = clin.loc[biopsies].groupby(["patient_id", "visit_date"])["inflammation"].transform("nunique") > 1
+paired_non_inflamed = biopsies[(mixed & (clin.loc[biopsies, "inflammation"] == "non_inflamed")).values]
+patients = sorted(clin.loc[biopsies, "patient_id"].unique())
+pat_cols = dict(zip(patients, [c for i, c in enumerate(tab10) if i not in (0, 3)]))
+scores = scores[scores["sample"].isin(biopsies)].merge(clin[["patient_id", "inflammation", "albumin", "Mayo", "days"]], left_on="sample", right_index=True)
+print(len(biopsies), "pre-colectomy biopsies; left out of albumin / Mayo / days:", paired_non_inflamed.tolist())
+```
+
+Hub scores: each GEP score is z-scored across the pre-colectomy biopsies, then averaged over the GEPs of the hub available in the biopsy (a GEP is missing when its cell category has fewer than 20 cells in the biopsy). `Hub_1_up` uses only the Hub_1 GEPs that are higher in inflamed UC in TAURUS (19 of 22).
+
+```{python}
+def hub_scores(col):
+    w = scores.pivot_table(index="sample", columns="GEP", values=col)
+    z = (w - w.mean()) / w.std()
+    hubs = {h: g.tolist() for h, g in uc.groupby("hub")["GEP"]}
+    hubs["Hub_1_up"] = uc.loc[(uc["hub"] == "Hub_1") & (uc["taurus_status"] == "Positive"), "GEP"].tolist()
+    out = pd.DataFrame({h: z[[g for g in gs if g in z.columns]].mean(1) for h, gs in hubs.items()})
+    n = pd.DataFrame({h: z[[g for g in gs if g in z.columns]].notna().sum(1) for h, gs in hubs.items()})
+    return out, n, hubs
+
+
+hub50, hub_n, hubs = hub_scores("score50")
+hub100, _, _ = hub_scores("score100")
+hub50.join(clin[["patient_id"]]).to_csv(f"{resdir}/hub_scores_per_sample.csv")
+pd.DataFrame({"GEPs in hub": {h: len(g) for h, g in hubs.items()}, "scored in Parse": {h: hub_n[h].max() for h in hubs},
+              "median GEPs per biopsy": hub_n.median()})
+```
+
+Depth: Spearman correlation of each GEP score with the median counts per cell of the biopsy and category. Low-depth biopsies detect fewer genes; `score_genes` compares with expression-matched control genes, which removes part of this.
+
+```{python}
+dc_ = scores.groupby("GEP").apply(lambda d: stats.spearmanr(d["score50"], d["median_counts"])[0]).rename("rho_depth")
+print(dc_.describe().round(2).to_string())
+print("GEPs with |rho| > 0.6:", dc_[dc_.abs() > 0.6].round(2).to_dict())
+```
+
+# Positive control: inflamed vs non-inflamed
+
+If the TAURUS programmes transfer to these data, the GEPs that are higher in inflamed UC in TAURUS should also be higher in the inflamed Parse biopsies. Two models per GEP (OLS; t of the inflamed term):
+
+- **within patients**: `score ~ C(patient_id) + inflamed`, in the patients with both inflamed and non-inflamed biopsies;
+- **across biopsies**: `score ~ inflamed`, all 22 pre-colectomy biopsies (closer to the TAURUS model, which had a patient random effect but many patients with both).
+
+The readout is the agreement with TAURUS across GEPs (Spearman of the t values; sign agreement among the GEPs significant in TAURUS), not individual p values.
+
+```{python}
+both = scores.groupby("patient_id")["inflammation"].nunique().pipe(lambda s: s[s > 1]).index.tolist()
+print("patients with both inflamed and non-inflamed biopsies:", both)
+rows = []
+for g_, d in scores.groupby("GEP"):
+    d = d.assign(inflamed=(d["inflammation"] == "inflamed").astype(int))
+    for model, dd, f in [("within patients", d[d["patient_id"].isin(both)], "score50 ~ C(patient_id) + inflamed"),
+                         ("across biopsies", d, "score50 ~ inflamed")]:
+        if dd["inflamed"].nunique() < 2 or dd["inflamed"].value_counts().min() < 2:
+            continue
+        fit = smf.ols(f, data=dd).fit()
+        rows.append({"GEP": g_, "model": model, "n": len(dd), "t": fit.tvalues["inflamed"], "p": fit.pvalues["inflamed"]})
+infl = pd.DataFrame(rows).merge(gep[["GEP", "category", "hub", "taurus_status", "taurus_t"]], on="GEP")
+infl.to_csv(f"{resdir}/inflamed_vs_non_inflamed.csv", index=False)
+summary = []
+for model, d in infl.dropna(subset=["taurus_t"]).groupby("model"):
+    rho, p = stats.spearmanr(d["t"], d["taurus_t"])
+    sig = d[d["taurus_status"] != "Not_sig"]
+    agree = (np.sign(sig["t"]) == np.sign(sig["taurus_t"]))
+    summary.append({"model": model, "GEPs": len(d), "Spearman rho vs TAURUS t": rho, "p": p,
+                    "sign agreement (TAURUS significant)": f"{agree.sum()} / {len(sig)}", "binomial p": stats.binomtest(agree.sum(), len(sig)).pvalue})
+pd.DataFrame(summary).round(4)
+```
+
+```{python}
+#| fig-width: 14
+#| fig-height: 6
+d = infl.dropna(subset=["taurus_t"])
+p = (gg.ggplot(d, gg.aes("taurus_t", "t", color="taurus_status"))
+     + gg.geom_hline(yintercept=0, color="lightgrey")
+     + gg.geom_vline(xintercept=0, color="lightgrey")
+     + gg.geom_point(size=3)
+     + gg.facet_wrap("model", scales="free_y")
+     + gg.scale_color_manual(values={"Positive": tab10[3], "Negative": tab10[0], "Not_sig": "grey"})
+     + gg.labs(x="TAURUS t (inflamed vs non-inflamed UC)", y="Parse t (inflamed vs non-inflamed)", color="TAURUS")
+     + gg.theme_bw() + my_theme + gg.theme(figure_size=(14, 6)))
+p.save(f"{figdir}/inflamed_vs_taurus.pdf", verbose=False)
+p
+```
+
+Hub scores by inflammation status (lines join the biopsies of a patient in time order):
+
+```{python}
+#| fig-width: 16
+#| fig-height: 6
+h = hub50.join(clin[["patient_id", "inflammation", "visit_date"]]).reset_index(names="sample").melt(
+    id_vars=["sample", "patient_id", "inflammation", "visit_date"], var_name="hub", value_name="score")
+h = h.sort_values("visit_date")
+p = (gg.ggplot(h, gg.aes("inflammation", "score"))
+     + gg.geom_boxplot(outlier_shape="", width=0.5)
+     + gg.geom_jitter(gg.aes(color="patient_id"), width=0.1, height=0, size=3)
+     + gg.facet_wrap("hub", nrow=1)
+     + gg.scale_color_manual(values=pat_cols)
+     + gg.labs(x="", y="hub score (mean z of GEP scores)", color="patient")
+     + gg.theme_bw() + my_theme + gg.theme(figure_size=(16, 6), axis_text_x=gg.element_text(rotation=45, ha="right")))
+p.save(f"{figdir}/hub_scores_inflammation.pdf", verbose=False)
+p
+```
+
+# Clinical associations within patients
+
+Repeated-measures correlation (rmcorr), as in `8_composition`: score and clinical value centred on the patient mean (patients with ≥ 2 biopsies with a value), Pearson r of the centred values, df = n − patients − 1 (equivalent to `score ~ C(patient_id) + variable`). The non-inflamed biopsy of the same-day pairs is left out.
+
+- **Primary**: Hub_1 vs albumin and vs Mayo (pre-specified: the TAURUS inflammation hub should be lower at higher albumin and higher at higher Mayo).
+- **Secondary**: all hubs × albumin, Mayo, days (BH over the 7 hub scores within each variable); every GEP (BH within category and variable).
+
+```{python}
+def rmcorr(x, y, p_):
+    d = pd.DataFrame({"x": x, "y": y, "p": p_}).dropna()
+    d = d[d["p"].map(d["p"].value_counts()) > 1]
+    xc, yc = d["x"] - d.groupby("p")["x"].transform("mean"), d["y"] - d.groupby("p")["y"].transform("mean")
+    r = np.corrcoef(xc, yc)[0, 1]
+    dfree = len(d) - d["p"].nunique() - 1
+    return r, 2 * stats.t.sf(abs(r) * np.sqrt(dfree / (1 - r**2)), dfree), len(d), d["p"].nunique(), xc, yc
+
+
+variables = ["albumin", "Mayo", "days"]
+clin_bx = clin.loc[biopsies.difference(paired_non_inflamed)]
+rows, centred = [], []
+for name, hs in {"top 50": hub50, "top 100": hub100}.items():
+    for hub in hs.columns:
+        for var in variables:
+            idx = clin_bx.index.intersection(hs.index)
+            r, pv, n, npat, xc, yc = rmcorr(clin_bx.loc[idx, var].astype(float), hs.loc[idx, hub], clin_bx.loc[idx, "patient_id"])
+            rows.append({"genes": name, "hub": hub, "variable": var, "n": n, "patients": npat, "r_rm": r, "p": pv})
+            if name == "top 50":
+                centred.append(pd.DataFrame({"hub": hub, "variable": var, "x": xc, "y": yc, "patient_id": clin_bx.loc[xc.index, "patient_id"]}))
+hub_res = pd.DataFrame(rows)
+hub_res["padj"] = hub_res.groupby(["genes", "variable"])["p"].transform(stats.false_discovery_control)
+hub_res.to_csv(f"{resdir}/hub_rmcorr.csv", index=False)
+centred = pd.concat(centred).reset_index(names="sample")
+hub_res.pivot_table(index=["genes", "hub"], columns="variable", values=["r_rm", "p", "padj"]).round(3)
+```
+
+```{python}
+#| fig-width: 20
+#| fig-height: 10
+def per_patient_lines(df, by):
+    seg = []
+    for key, g in df.groupby(by + ["patient_id"], observed=True):
+        if g["x"].nunique() > 1:
+            s, a = np.polyfit(g["x"], g["y"], 1)
+            x0, x1 = g["x"].min(), g["x"].max()
+            seg.append(dict(zip(by + ["patient_id"], key)) | {"x0": x0, "x1": x1, "y0": a + s * x0, "y1": a + s * x1})
+    return pd.DataFrame(seg)
+
+
+d = centred[centred["variable"].isin(["albumin", "Mayo"])].copy()
+st = hub_res[hub_res["genes"] == "top 50"].set_index(["hub", "variable"])
+d["panel"] = [f"{h} vs {v}\nr {st.loc[(h, v), 'r_rm']:.2f}, p {st.loc[(h, v), 'p']:.2g}" for h, v in zip(d["hub"], d["variable"])]
+order = [f for v in ["albumin", "Mayo"] for h in hub50.columns for f in d.loc[(d["hub"] == h) & (d["variable"] == v), "panel"].unique()]
+d["panel"] = pd.Categorical(d["panel"], order)
+seg = per_patient_lines(d, ["panel"])
+p = (gg.ggplot(d, gg.aes("x", "y"))
+     + gg.geom_hline(yintercept=0, color="lightgrey")
+     + gg.geom_vline(xintercept=0, color="lightgrey")
+     + gg.geom_segment(gg.aes(x="x0", xend="x1", y="y0", yend="y1", color="patient_id"), data=seg, size=0.8)
+     + gg.geom_point(gg.aes(color="patient_id"), size=3)
+     + gg.facet_wrap("panel", nrow=2, scales="free_x")
+     + gg.scale_color_manual(values=pat_cols)
+     + gg.labs(x="clinical value (centred per patient)", y="hub score (centred per patient)", color="patient")
+     + gg.theme_bw() + my_theme + gg.theme(figure_size=(20, 10), strip_text=gg.element_text(size=12)))
+p.save(f"{figdir}/hub_scores_vs_clinical.pdf", verbose=False)
+p
+```
+
+Per GEP (top 50 genes); `*` p < 0.05, `+` padj < 0.1 (BH within category and variable). For the GEPs higher in inflamed UC in TAURUS, the expected sign is negative for albumin and positive for Mayo.
+
+```{python}
+rows = []
+for (g_, cat), d in scores.groupby(["GEP", "category"]):
+    d = d[d["sample"].isin(clin_bx.index)]
+    for var in variables:
+        r, pv, n, npat, _, _ = rmcorr(d[var].astype(float).values, d["score50"].values, d["patient_id"].values)
+        rows.append({"GEP": g_, "category": cat, "variable": var, "n": n, "patients": npat, "r_rm": r, "p": pv})
+gep_res = pd.DataFrame(rows).dropna(subset=["p"])
+gep_res["padj"] = gep_res.groupby(["category", "variable"])["p"].transform(stats.false_discovery_control)
+gep_res = gep_res.merge(gep[["GEP", "hub", "taurus_status", "top_genes"]], on="GEP")
+gep_res.to_csv(f"{resdir}/gep_rmcorr.csv", index=False)
+up = gep_res[gep_res["taurus_status"] == "Positive"]
+pd.DataFrame({var: {"GEPs": len(d), "expected sign": int((np.sign(d["r_rm"]) == (-1 if var == "albumin" else 1)).sum()), "p < 0.05": int((d["p"] < 0.05).sum())}
+              for var, d in up.groupby("variable") if var != "days"}).T.rename_axis("TAURUS inflamed-up GEPs")
+```
+
+```{python}
+#| fig-width: 12
+#| fig-height: 24
+d = gep_res.copy()
+d["label"] = d["r_rm"].round(2).astype(str) + np.where(d["padj"] < 0.1, "+", np.where(d["p"] < 0.05, "*", ""))
+d["row"] = d["GEP"] + " (" + d["hub"].fillna("-") + ", " + d["taurus_status"].fillna("-").str.replace("_", " ") + ")"
+d["row"] = pd.Categorical(d["row"], d.sort_values(["category", "GEP"])["row"].unique()[::-1])
+p = (gg.ggplot(d, gg.aes("variable", "row", fill="r_rm"))
+     + gg.geom_tile(color="white")
+     + gg.geom_text(gg.aes(label="label"), size=9)
+     + gg.facet_grid("category ~ .", scales="free_y", space="free_y")
+     + gg.scale_fill_gradient2(low=tab10[0], mid="white", high=tab10[3], limits=(-1, 1))
+     + gg.labs(x="", y="", fill="rmcorr r")
+     + gg.theme_bw() + my_theme + gg.theme(figure_size=(12, 24), axis_text_y=gg.element_text(size=8), strip_text_y=gg.element_text(size=11, angle=0)))
+p.save(f"{figdir}/gep_rmcorr.pdf", verbose=False)
+p
+```
+
+GEPs with p < 0.05 for albumin or Mayo:
+
+```{python}
+gep_res[(gep_res["p"] < 0.05) & (gep_res["variable"] != "days")].sort_values("p").round(3)
+```
+
+# Links to earlier results
+
+Within-patient correlation (rmcorr, all 22 pre-colectomy biopsies with the centred PCA) of the hub scores with PC1 of the patient-centred CLR PCA of the immune `cell_type_2` composition (`8_composition`; PC1 rises with albumin within patients):
+
+```{python}
+pc1 = pd.read_csv("8_composition/outputs/files/clr_centred_pca_cell_type_2_Immune.csv", index_col=0)["PC1"]
+idx = pc1.index.intersection(hub50.index)
+pd.DataFrame({h: dict(zip(["r_rm", "p", "n", "patients"], rmcorr(pc1.loc[idx], hub50.loc[idx, h], clin.loc[idx, "patient_id"])[:4]))
+              for h in hub50.columns}).T.round(3)
+```
+
+Mean B cell and plasma cell GEP scores (top 50 genes) per state of `13_B_plasma`, z-scored per GEP across states:
+
+```{python}
+#| fig-width: 12
+#| fig-height: 10
+state = pd.read_csv("13_B_plasma/outputs/files/annotation.csv", index_col=0)["state"]
+rows = []
+for cat in ["Bcell", "Plasma"]:
+    s = cell_scores[cat].xs(50, axis=1, level=1)  # columns (GEP, n genes)
+    m = s.join(state).dropna(subset=["state"]).groupby("state").mean()
+    m = m.loc[~m.index.str.startswith("Doublet")]
+    rows.append(((m - m.mean()) / m.std()).reset_index().melt(id_vars="state", var_name="GEP", value_name="z").assign(category=cat))
+d = pd.concat(rows).merge(gep[["GEP", "top_genes", "taurus_status"]], on="GEP")
+d["GEP_label"] = d["GEP"] + ": " + d["top_genes"].str.split(", ").str[:4].str.join(", ")
+p = (gg.ggplot(d, gg.aes("state", "GEP_label", fill="z"))
+     + gg.geom_tile(color="white")
+     + gg.facet_grid("category ~ .", scales="free", space="free")
+     + gg.scale_fill_gradient2(low=tab10[0], mid="white", high=tab10[3])
+     + gg.labs(x="", y="", fill="z (across states)")
+     + gg.theme_bw() + my_theme + gg.theme(figure_size=(12, 10), axis_text_x=gg.element_text(rotation=45, ha="right"),
+                                           axis_text_y=gg.element_text(size=10)))
+p.save(f"{figdir}/b_plasma_states_geps.pdf", verbose=False)
+p
+```
+
+# Session info
+
+```{python}
+session_info.show()
+```

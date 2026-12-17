@@ -1,5 +1,6 @@
 # Patient overview table of the Parse cohort: one row per patient, with the per-visit
-# evolution of the endoscopic Mayo sub-score, serum albumin and days from admission.
+# evolution of the inflammation status of the biopsies, the endoscopic Mayo sub-score, serum albumin
+# and days from admission.
 # Clinical values: ../../KKIK_crossmodalities/metadata/KKIK_samples_all_modalities.csv
 # (sample metadata source of truth). Run from the project root:
 #   ~/minstallation/.venvs/KKIK_parse/bin/python presentation/patient_table.py
@@ -36,6 +37,9 @@ def fmt(x):
 rows = []
 for pid, d in m.groupby("patient_id"):
     visits = d.sort_values("visit_date").groupby("visit_date", sort=True).first()
+    # inflammation status of the biopsies of each visit: I, N, or I+N when both were taken that day
+    infl = d.groupby("visit_date", sort=True)["inflammation"].agg(
+        lambda x: "+".join(sorted({"inflamed": "I", "non_inflamed": "N"}[i] for i in x)))
     tags = ["C" if s else ("P" if a else "") for s, a in zip(visits["colectomy_specimen_master"], visits["after_colectomy"])]
     days = [f"{v}{f' ({t})' if t else ''}" for v, t in zip(visits["day"], tags)]
     had_colectomy = d["colectomy_date"].notna().any()
@@ -50,6 +54,7 @@ for pid, d in m.groupby("patient_id"):
         "Response": "Responder" if d["response_group"].iloc[0] == "responder" else "Non-responder",
         "Samples (visits)": f"{len(d)} ({len(visits)})",
         "Colectomy": f"Yes (day {col_day})" if had_colectomy else "No",
+        "Inflammation": " → ".join(infl),
         "Mayo": " → ".join(fmt(x) for x in visits["mayo"]),
         "Albumin (g/L)": " → ".join(fmt(x) for x in visits["albumin"]),
         "Days from admission": " → ".join(days),
@@ -61,7 +66,7 @@ table.to_excel("presentation/patient_table.xlsx", index=False)
 print(table.to_string(index=False))
 
 note = (
-    "One value per visit (same-day biopsies pooled). Mayo: endoscopic sub-score of the biopsied segment "
+    "One value per visit (same-day biopsies pooled). Inflammation: I inflamed, N non-inflamed, I+N both biopsied that day. Mayo: endoscopic sub-score of the biopsied segment "
     "(sigmoid; rectum after colectomy).\nC: colectomy specimen; P: post-colectomy rectal stump. –: not available."
 )
 fig, ax = plt.subplots(figsize=(15, 0.42 * (len(table) + 1)))

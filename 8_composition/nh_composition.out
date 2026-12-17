@@ -1,37 +1,42 @@
-Fri Dec  4 01:55:15 PM CET 2026
+Mon Dec  7 02:40:45 PM CET 2026
 == 8_composition
 
 Starting kkik_parse kernel...[IPKernelApp] WARNING | Kernel is running over TCP without encryption. All communication (including code and outputs) is sent in plain text and is susceptible to eavesdropping. Use IPC transport or launch with kernel manager-provisioned CurveZMQ keys to enable transport encryption.
 Done
 
 Executing '8_composition.quarto_ipynb'
-  Cell 1/27: ''...Done
-  Cell 2/27: ''...Done
-  Cell 3/27: ''...Done
-  Cell 4/27: ''...Done
-  Cell 5/27: ''...Done
-  Cell 6/27: ''...Done
-  Cell 7/27: ''...Done
-  Cell 8/27: ''...Done
-  Cell 9/27: ''...Done
-  Cell 10/27: ''...Done
-  Cell 11/27: ''...Done
-  Cell 12/27: ''...Done
-  Cell 13/27: ''...Done
-  Cell 14/27: ''...Done
-  Cell 15/27: ''...Done
-  Cell 16/27: ''...Done
-  Cell 17/27: ''...Done
-  Cell 18/27: ''...Done
-  Cell 19/27: ''...Done
-  Cell 20/27: ''...Done
-  Cell 21/27: ''...Done
-  Cell 22/27: ''...Done
-  Cell 23/27: ''...Done
-  Cell 24/27: ''...Done
-  Cell 25/27: ''...Done
-  Cell 26/27: ''...Done
-  Cell 27/27: ''...Done
+  Cell 1/32: ''...Done
+  Cell 2/32: ''...Done
+  Cell 3/32: ''...Done
+  Cell 4/32: ''...Done
+  Cell 5/32: ''...Done
+  Cell 6/32: ''...Done
+  Cell 7/32: ''...Done
+  Cell 8/32: ''...Done
+  Cell 9/32: ''...Done
+  Cell 10/32: ''...Done
+  Cell 11/32: ''...Done
+  Cell 12/32: ''...Done
+  Cell 13/32: ''...Done
+  Cell 14/32: ''...Done
+  Cell 15/32: ''...Done
+  Cell 16/32: ''...Done
+  Cell 17/32: ''...Done
+  Cell 18/32: ''...Done
+  Cell 19/32: ''...Done
+  Cell 20/32: ''...Done
+  Cell 21/32: ''...Done
+  Cell 22/32: ''...Done
+  Cell 23/32: ''...Done
+  Cell 24/32: ''...Done
+  Cell 25/32: ''...Done
+  Cell 26/32: ''...Done
+  Cell 27/32: ''...Done
+  Cell 28/32: ''...Done
+  Cell 29/32: ''...Done
+  Cell 30/32: ''...Done
+  Cell 31/32: ''...Done
+  Cell 32/32: ''...Done
 
 [1mpandoc [22m
   to: html
@@ -61,4 +66,4 @@ Executing '8_composition.quarto_ipynb'
 Output created: 8_composition.html
 
 EXIT: 0
-Fri Dec  4 01:56:24 PM CET 2026
+Mon Dec  7 02:41:57 PM CET 2026

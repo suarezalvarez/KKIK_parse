@@ -1,0 +1,78 @@
+Fri Dec  4 03:56:10 PM CET 2026
+== 10_immune_programs
+
+Starting kkik_parse kernel...[IPKernelApp] WARNING | Kernel is running over TCP without encryption. All communication (including code and outputs) is sent in plain text and is susceptible to eavesdropping. Use IPC transport or launch with kernel manager-provisioned CurveZMQ keys to enable transport encryption.
+Done
+
+Executing '10_immune_programs.quarto_ipynb'
+  Cell 1/13: ''...Done
+  Cell 2/13: ''...Done
+  Cell 3/13: ''...Done
+  Cell 4/13: ''.../home/marsua/minstallation/.venvs/KKIK_parse/lib/python3.13/site-packages/pydeseq2/glm.py:105: RuntimeWarning: overflow encountered in exp
+  mu_ = size_factors * np.exp(X @ beta)
+/home/marsua/minstallation/.venvs/KKIK_parse/lib/python3.13/site-packages/pydeseq2/distributions.py:68: RuntimeWarning: invalid value encountered in multiply
+  + (-logbinom + (counts + alpha_neg1) * np.log(alpha_neg1 + mu) - counts * np.log(mu)).sum()
+/home/marsua/minstallation/.venvs/KKIK_parse/lib/python3.13/site-packages/pydeseq2/distributions.py:68: RuntimeWarning: invalid value encountered in subtract
+  + (-logbinom + (counts + alpha_neg1) * np.log(alpha_neg1 + mu) - counts * np.log(mu)).sum()
+/home/marsua/minstallation/.venvs/KKIK_parse/lib/python3.13/site-packages/pydeseq2/glm.py:109: RuntimeWarning: overflow encountered in exp
+  mu_ = size_factors * np.exp(X @ beta)
+/home/marsua/minstallation/.venvs/KKIK_parse/lib/python3.13/site-packages/pydeseq2/glm.py:110: RuntimeWarning: invalid value encountered in divide
+  return -X.T @ counts + ((1 / disp + counts) * mu_ / (1 / disp + mu_)) @ X + ridge_factor @ beta
+/home/marsua/minstallation/.venvs/KKIK_parse/lib/python3.13/site-packages/pydeseq2/glm.py:105: RuntimeWarning: overflow encountered in exp
+  mu_ = size_factors * np.exp(X @ beta)
+/home/marsua/minstallation/.venvs/KKIK_parse/lib/python3.13/site-packages/pydeseq2/distributions.py:68: RuntimeWarning: invalid value encountered in subtract
+  + (-logbinom + (counts + alpha_neg1) * np.log(alpha_neg1 + mu) - counts * np.log(mu)).sum()
+/home/marsua/minstallation/.venvs/KKIK_parse/lib/python3.13/site-packages/pydeseq2/glm.py:109: RuntimeWarning: overflow encountered in exp
+  mu_ = size_factors * np.exp(X @ beta)
+/home/marsua/minstallation/.venvs/KKIK_parse/lib/python3.13/site-packages/pydeseq2/glm.py:110: RuntimeWarning: invalid value encountered in divide
+  return -X.T @ counts + ((1 / disp + counts) * mu_ / (1 / disp + mu_)) @ X + ridge_factor @ beta
+/home/marsua/minstallation/.venvs/KKIK_parse/lib/python3.13/site-packages/pydeseq2/glm.py:105: RuntimeWarning: overflow encountered in exp
+  mu_ = size_factors * np.exp(X @ beta)
+/home/marsua/minstallation/.venvs/KKIK_parse/lib/python3.13/site-packages/pydeseq2/distributions.py:68: RuntimeWarning: invalid value encountered in multiply
+  + (-logbinom + (counts + alpha_neg1) * np.log(alpha_neg1 + mu) - counts * np.log(mu)).sum()
+/home/marsua/minstallation/.venvs/KKIK_parse/lib/python3.13/site-packages/pydeseq2/distributions.py:68: RuntimeWarning: invalid value encountered in subtract
+  + (-logbinom + (counts + alpha_neg1) * np.log(alpha_neg1 + mu) - counts * np.log(mu)).sum()
+/home/marsua/minstallation/.venvs/KKIK_parse/lib/python3.13/site-packages/pydeseq2/glm.py:109: RuntimeWarning: overflow encountered in exp
+  mu_ = size_factors * np.exp(X @ beta)
+/home/marsua/minstallation/.venvs/KKIK_parse/lib/python3.13/site-packages/pydeseq2/glm.py:110: RuntimeWarning: invalid value encountered in divide
+  return -X.T @ counts + ((1 / disp + counts) * mu_ / (1 / disp + mu_)) @ X + ridge_factor @ beta
+Done
+  Cell 5/13: ''...Done
+  Cell 6/13: ''...Done
+  Cell 7/13: ''...Done
+  Cell 8/13: ''...Done
+  Cell 9/13: ''...Done
+  Cell 10/13: ''...Done
+  Cell 11/13: ''...Done
+  Cell 12/13: ''...Done
+  Cell 13/13: ''...Done
+
+[1mpandoc [22m
+  to: html
+  output-file: 10_immune_programs.html
+  standalone: true
+  embed-resources: true
+  section-divs: true
+  html-math-method: mathjax
+  wrap: none
+  default-image-extension: png
+  toc: true
+  variables: {}
+  
+[1mmetadata[22m
+  document-css: false
+  link-citations: true
+  date-format: long
+  lang: en
+  engines:
+    - path: /home/marsua/minstallation/miniforge3/share/quarto/extension-subtrees/julia-engine/_extensions/julia-engine/julia-engine.js
+  title: 'Immune expression programs: albumin, Mayo and inflamed vs non-inflamed'
+  author: Martín Suárez Álvarez
+  date: today
+  jupyter: kkik_parse
+  theme: minty
+  
+Output created: 10_immune_programs.html
+
+EXIT: 0
+Fri Dec  4 03:57:03 PM CET 2026

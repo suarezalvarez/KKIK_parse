@@ -1,0 +1,51 @@
+Fri Dec  4 03:28:58 PM CET 2026
+== 9_mcastra_mofa_horseshoe
+
+Starting kkik_parse kernel...[IPKernelApp] WARNING | Kernel is running over TCP without encryption. All communication (including code and outputs) is sent in plain text and is susceptible to eavesdropping. Use IPC transport or launch with kernel manager-provisioned CurveZMQ keys to enable transport encryption.
+Done
+
+Executing '9_mcastra_mofa_horseshoe.quarto_ipynb'
+  Cell 1/14: ''...Done
+  Cell 2/14: ''...Done
+  Cell 3/14: ''...Done
+  Cell 4/14: ''...Done
+  Cell 5/14: ''...Done
+  Cell 6/14: ''...Done
+  Cell 7/14: ''...Done
+  Cell 8/14: ''...Done
+  Cell 9/14: ''...Done
+  Cell 10/14: ''...Done
+  Cell 11/14: ''...Done
+  Cell 12/14: ''...Done
+  Cell 13/14: ''...Done
+  Cell 14/14: ''...Done
+
+[1mpandoc [22m
+  to: html
+  output-file: 9_mcastra_mofa_horseshoe.html
+  standalone: true
+  embed-resources: true
+  section-divs: true
+  html-math-method: mathjax
+  wrap: none
+  default-image-extension: png
+  toc: true
+  variables: {}
+  
+[1mmetadata[22m
+  document-css: false
+  link-citations: true
+  date-format: long
+  lang: en
+  engines:
+    - path: /home/marsua/minstallation/miniforge3/share/quarto/extension-subtrees/julia-engine/_extensions/julia-engine/julia-engine.js
+  title: Immune multicellular factors (MOFA-FLEX, horseshoe prior, K = 15) and clinical associations
+  author: Martín Suárez Álvarez
+  date: today
+  jupyter: kkik_parse
+  theme: minty
+  
+Output created: 9_mcastra_mofa_horseshoe.html
+
+EXIT: 0
+Fri Dec  4 03:34:59 PM CET 2026

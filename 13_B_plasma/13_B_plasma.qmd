@@ -1,0 +1,584 @@
+---
+title: "B cells and plasma cells: states, composition and expression within patients"
+author: "Martín Suárez Álvarez"
+date: today
+format:
+    html:
+        embed-resources: true
+        code-fold: true
+        theme: minty
+        toc: true
+jupyter: kkik_parse
+---
+
+# Pre
+
+::: {.callout-note}
+Render from the project root after `7_merge`:
+
+```bash
+setsid nohup bash 13_B_plasma/run_B_plasma.sh > 13_B_plasma/nh_B_plasma.out 2>&1 & disown
+```
+:::
+
+The B cell / plasma cell compartment carries the clearest within-patient signal so far (immune CLR PC1 contrasts plasma cells with B and myeloid cells and follows albumin; the plasma cell views of the centred MOFA carry NF-κB / interferon genes). Isotype (`cell_type_3`) is fixed per cell; this step looks for **cell states** that cut across isotype, and asks:
+
+1. Which B cell and plasma cell states are there? Subclustering with the immunoglobulin genes excluded from the HVGs, so that isotype does not drive the clusters.
+2. Does the composition of states change with albumin, the sigmoid Mayo sub-score or time within patients? CLR within the plasma cells and within the B cells, repeated-measures correlation (rmcorr).
+3. Does expression within a state change with albumin or Mayo within patients? Pseudobulk per biopsy and state, PyDESeq2 `~ patient_id + variable`, per-sample PROGENy and a score of the NF-κB / interferon genes that drive the MOFA Factor 1 enrichment.
+
+```{python}
+import os
+import re
+import warnings
+
+warnings.filterwarnings("ignore")
+import decoupler as dc
+import harmonypy as hm
+import matplotlib.colors as mcolors
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+import plotnine as gg
+import scanpy as sc
+import session_info
+import statsmodels.formula.api as smf
+from mizani.bounds import squish
+from pydeseq2.dds import DefaultInference, DeseqDataSet
+from pydeseq2.ds import DeseqStats
+from scipy import stats
+
+sc.set_figure_params(vector_friendly=True, dpi_save=300)
+plt.rcParams["font.sans-serif"] = "Nimbus sans"
+my_theme = gg.theme(
+    text=gg.element_text(family="Nimbus sans"),
+    panel_grid_major=gg.element_blank(),
+    panel_grid_minor=gg.element_blank(),
+    panel_border=gg.element_rect(color="black", fill="none", size=0.5 * 72.27 / 25.4),
+    panel_background=gg.element_blank(),
+    legend_text=gg.element_text(size=16),
+    legend_title=gg.element_text(size=16),
+    axis_title=gg.element_text(size=16),
+    axis_text=gg.element_text(size=16, color="black"),
+    axis_line=gg.element_blank(),
+    plot_title=gg.element_text(size=16),
+    strip_background=gg.element_blank(),
+    strip_text=gg.element_text(size=16),
+)
+tab10 = [mcolors.to_hex(c) for c in plt.cm.tab10.colors]
+tab20 = [mcolors.to_hex(c) for c in plt.cm.tab20.colors]
+step = "13_B_plasma"
+resdir, figdir = f"{step}/outputs/files", f"{step}/outputs/figures"
+os.makedirs(resdir, exist_ok=True)
+os.makedirs(figdir, exist_ok=True)
+rs = 0
+inference = DefaultInference(n_cpus=8)
+# immunoglobulin, TCR, mitochondrial and ribosomal genes are left out of the HVGs
+hvg_exclude = r"^(IG[HKL]V|TR[ABDG]V|IG[HKL][DJ]\d|TR[ABDG][DJ]\d|IGKC$|IGLC\d|IGLL\d$|IGHGP$|IGH[AGMDE]\d?$|JCHAIN$|MT-|RP[SL]\d)"
+# also left out of the marker lists: unnamed genes and lincRNAs
+marker_exclude = hvg_exclude[:-1] + r"|ENSG|LINC)"
+signatures = {
+    "cycling": ["MKI67", "TOP2A", "CENPF", "NUSAP1", "TPX2", "ASPM", "SMC4", "CDK1", "HMGB2", "TUBB", "STMN1", "BIRC5"],
+    "UPR": ["HSPA5", "HSP90B1", "CALR", "PDIA4", "PDIA6", "HYOU1", "SEC11C", "SSR4", "TXNDC5", "FKBP11", "MANF", "DNAJB11"],
+    "NFkB_IEG": ["NFKBIA", "TNFAIP3", "NFKBIZ", "NFKB1", "IRF1", "MIR155HG", "JUN", "FOS", "FOSB", "DUSP5", "PPP1R15A", "IER2", "BIRC3", "CD69"],
+    "heat_shock": ["HSPA1A", "HSPA1B", "DNAJB1", "HSPH1", "HSP90AA1", "HSPE1", "HSPD1", "HSPA8"],
+    "IFN": ["IFIT1", "IFIT3", "ISG15", "MX1", "OAS1", "IFI44L", "STAT1", "XAF1", "IFI6", "GBP1"],
+    "stromal_ambient": ["COL1A2", "COL3A1", "CALD1", "PRKG1", "NFIA", "DCN", "RBMS3", "TCF7L2"],
+    "T_doublet": ["CD247", "FYN", "CD3E", "SKAP1", "THEMIS", "CD96", "STAT4"],
+}
+
+
+def process(a, resolutions, n_pcs=30):
+    """HVGs per sample without Ig genes, PCA, harmony on sample, UMAP, Leiden, signature scores."""
+    sc.pp.highly_variable_genes(a, batch_key="sample", n_top_genes=2000)
+    a.var.loc[a.var_names.str.match(hvg_exclude), "highly_variable"] = False
+    sc.pp.pca(a, mask_var="highly_variable", random_state=rs)
+    z = np.asarray(hm.run_harmony(a.obsm["X_pca"][:, :n_pcs], a.obs, "sample", random_state=rs).Z_corr)
+    a.obsm["X_pca_harmony"] = z if z.shape[0] == a.n_obs else z.T
+    sc.pp.neighbors(a, use_rep="X_pca_harmony", random_state=rs)
+    sc.tl.umap(a, random_state=rs)
+    for r in resolutions:
+        sc.tl.leiden(a, resolution=r, key_added=f"leiden_{r}", random_state=rs, flavor="igraph", n_iterations=2)
+    for s, g in signatures.items():
+        sc.tl.score_genes(a, [x for x in g if x in a.var_names], score_name=s, random_state=rs)
+    return a
+
+
+def detection(a, key, genes):
+    """% of cells of each cluster with the gene detected."""
+    genes = [g for g in dict.fromkeys(genes) if g in a.var_names]
+    x = pd.DataFrame(a[:, genes].X.toarray() > 0, columns=genes, index=a.obs_names).groupby(a.obs[key].values).mean()
+    return (100 * x).round(0).astype(int)
+
+
+def cluster_summary(a, key):
+    s = a.obs.groupby(key, observed=True)[list(signatures) + ["total_counts", "scDblFinder.score"]].median()
+    return s.assign(cells=a.obs[key].value_counts(), samples=a.obs.groupby(key, observed=True)["sample"].nunique())
+
+
+def markers(a, key, n=20):
+    sc.tl.rank_genes_groups(a, key, method="wilcoxon", use_raw=False, pts=True)
+    df = sc.get.rank_genes_groups_df(a, None)
+    df = df[~df["names"].str.match(marker_exclude) & (df["logfoldchanges"] > 0.5) & (df["pct_nz_group"] > 0.1)]
+    return df.groupby("group").head(n).groupby("group")["names"].apply(", ".join).to_frame("top markers")
+```
+
+# Data
+
+B cells and plasma cells of all 27 samples (`cell_type_2` B_cells, PC_IgA, PC_IgG, PC_IgM) from `7_merge`. All samples are used for clustering (more cells per state); the clinical analyses use the pre-colectomy biopsies only.
+
+```{python}
+adata = sc.read_h5ad("7_merge/outputs/files/sc.h5ad")
+adata = adata[adata.obs["cell_type_2"].astype(str).str.match(r"PC_|B_cells")].copy()
+for k in list(adata.obsm):
+    del adata.obsm[k]
+for k in list(adata.obsp):
+    del adata.obsp[k]
+adata.X = adata.layers["lognorm"].copy()
+pd.crosstab(adata.obs["cell_type_3"], adata.obs["cell_type_2"])
+```
+
+# Subclustering
+
+## B cells and plasma cells together
+
+First pass on all B and plasma cells, to find doublets with other compartments.
+
+```{python}
+adata = process(adata, [1.2])
+cluster_summary(adata, "leiden_1.2").round(2)
+```
+
+```{python}
+sc.pl.embedding(adata, basis="umap", color=["cell_type_3", "leiden_1.2", "scDblFinder.score", "T_doublet"], ncols=2, cmap="magma")
+```
+
+One cluster combines a high doublet score, twice the counts of the others and T cell genes (CD247, FYN, SKAP1): plasma cell / T cell doublets. It is removed before the plasma cell subclustering (T cell doublets among the B cells form their own cluster below).
+
+```{python}
+s = cluster_summary(adata, "leiden_1.2")
+t_doublet = s["T_doublet"].idxmax()
+assert t_doublet == s["scDblFinder.score"].idxmax() == "2"
+adata.obs["first_pass"] = adata.obs["leiden_1.2"].astype(str)
+```
+
+## Plasma cells
+
+```{python}
+pc = process(adata[adata.obs["cell_type_2"].astype(str).str.startswith("PC_") & (adata.obs["leiden_1.2"] != t_doublet)].copy(), [0.5, 1.0])
+pc_sum = cluster_summary(pc, "leiden_1.0")
+pc_det = detection(pc, "leiden_1.0", ["MKI67", "TOP2A", "HLA-DRA", "CD38", "EBF1", "BANK1", "SDC1", "XBP1", "PRDM1", "TXNDC5", "MZB1",
+                                      "NFKBIA", "TNFAIP3", "MIR155HG", "HSPA1A", "DNAJB1", "COL1A2", "PIGR", "IGHG1", "IGHA1", "IGHA2", "IGHM"])
+pc_sum.round(2).join(markers(pc, "leiden_1.0"))
+```
+
+```{python}
+pc_det.T
+```
+
+```{python}
+pd.crosstab(pc.obs["leiden_1.0"], pc.obs["cell_type_3"], normalize="index").round(2)
+```
+
+There is no clean separation of plasma cells into discrete types: most clusters differ by degree (UPR, immediate-early genes, depth). Four groups stand out and are labelled; the rest are mature plasma cells.
+
+- **Plasmablast**: the cluster with the most proliferating cells (MKI67, TOP2A), the most HLA-DR and CD38 and some residual B cell programme (EBF1, BANK1); IgG-skewed. Newly generated antibody-secreting cells.
+- **PC_activated**: the two clusters with the highest NF-κB / immediate-early score (NFKBIA, TNFAIP3, NFKBIZ, NFKB1, MIR155HG, JUN, FOSB).
+- **PC_heat_shock**: highest heat-shock score (HSPA1A, DNAJB1, HSPH1, HSP90AA1). Could be a stress response of the tissue or of handling.
+- **PC_ambient**: the two clusters with the highest stromal / epithelial transcripts (COL1A2, CALD1, PRKG1, PIGR). Not a biological state: ambient RNA or doublets (one has a high doublet score). Kept as a label, left out of the composition.
+
+```{python}
+top = lambda col, n=1: pc_sum[col].sort_values(ascending=False).index[:n].tolist()
+pc_map = {"2": "Plasmablast", "9": "PC_activated", "12": "PC_activated", "7": "PC_heat_shock", "5": "PC_ambient", "13": "PC_ambient"}
+assert top("cycling") == ["2"] or pc_det["MKI67"].idxmax() == "2"
+assert sorted(top("NFkB_IEG", 2)) == ["12", "9"]
+assert top("heat_shock") == ["7"]
+assert sorted(top("stromal_ambient", 2)) == ["13", "5"]
+pc.obs["state"] = pc.obs["leiden_1.0"].astype(str).map(pc_map).fillna("PC_mature")
+pc.obs["state"].value_counts()
+```
+
+## B cells
+
+```{python}
+b = process(adata[adata.obs["cell_type_2"] == "B_cells"].copy(), [0.5, 1.0])
+b_sum = cluster_summary(b, "leiden_0.5")
+b_det = detection(b, "leiden_0.5", ["MS4A1", "IGHD", "IGHM", "IGHA1", "IGHG1", "TCL1A", "FCER2", "IL4R", "TNFRSF13B", "CR2", "RGS13", "AICDA",
+                                    "BCL6", "MKI67", "FCRL5", "ITGAX", "CD83", "NR4A1", "CD69", "BIRC3", "COL1A2", "CD3E"])
+b_sum.round(2).join(markers(b, "leiden_0.5"))
+```
+
+```{python}
+b_det.T
+```
+
+- **B_naive**: IGHD, IGHM, IL4R, FCER2; low TACI (TNFRSF13B); BACH2, FOXP1, ZBTB16.
+- **B_memory**: TACI+, BANK1, CCSER1, BCL2; class-switched transcripts (IGHA1). Three clusters plus a small one (about 30 cells) that differ by degree.
+- **B_GC**: germinal-centre B cells, RGS13, BCL6, AICDA, MKI67, LPP, MYO1E (lymphoid follicles).
+- **B_atypical**: FCRL5, ITGAX, SOX5, ZEB2, TOX (atypical / age-associated B cells).
+- **B_activated**: CD83, NFKB1, REL, NR4A3, BIRC3.
+- **Doublet_T** (CD247, FYN, STAT4; high doublet score and counts) and **Doublet_stromal** (FN1, COL1A2, SERPINE1, CALD1): removed.
+
+```{python}
+b_map = {"5": "B_naive", "0": "B_memory", "1": "B_memory", "6": "B_memory", "8": "B_memory", "7": "B_GC", "9": "B_atypical",
+         "10": "B_activated", "3": "Doublet_T", "2": "Doublet_stromal", "4": "Doublet_stromal"}
+assert b_det["RGS13"].idxmax() == "7" and b_det["FCRL5"].idxmax() == "9" and b_det["IGHD"].idxmax() == "5"
+assert b_sum["T_doublet"].idxmax() == "3"
+assert sorted(b_sum["stromal_ambient"].sort_values(ascending=False).index[:2]) == ["2", "4"]
+assert b_sum.drop("3")["NFkB_IEG"].idxmax() == "10"
+b.obs["state"] = b.obs["leiden_0.5"].astype(str).map(b_map)
+b.obs["state"].value_counts()
+```
+
+# Annotation
+
+```{python}
+pc_states = ["Plasmablast", "PC_mature", "PC_activated", "PC_heat_shock", "PC_ambient"]
+b_states = ["B_naive", "B_memory", "B_GC", "B_atypical", "B_activated"]
+states = pc_states + b_states + ["Doublet_T", "Doublet_stromal"]
+adata.obs["state"] = "Doublet_T"  # first-pass doublet cluster
+adata.obs.loc[pc.obs_names, "state"] = pc.obs["state"]
+adata.obs.loc[b.obs_names, "state"] = b.obs["state"]
+adata.obs["state"] = pd.Categorical(adata.obs["state"], states)
+state_cols = dict(zip(states, tab20[: len(states)]))
+adata.uns["state_colors"] = [state_cols[s] for s in states]
+for a in (pc, b):
+    a.obs["state"] = pd.Categorical(a.obs["state"], [s for s in states if s in set(a.obs["state"])])
+    a.uns["state_colors"] = [state_cols[s] for s in a.obs["state"].cat.categories]
+adata.obs[["sample", "patient_id", "cell_type_2", "cell_type_3", "state"]].to_csv(f"{resdir}/annotation.csv")
+pd.crosstab(adata.obs["state"], adata.obs["cell_type_3"])
+```
+
+```{python}
+fig, axes = plt.subplots(1, 3, figsize=(24, 7))
+for ax, a, title in zip(axes, [adata, pc, b], ["B and plasma cells", "Plasma cells", "B cells"]):
+    sc.pl.embedding(a, basis="umap", color="state", ax=ax, show=False, title=title, frameon=False)
+plt.tight_layout()
+fig.savefig(f"{figdir}/umap_states.pdf")
+plt.show()
+```
+
+```{python}
+sc.pl.embedding(pc, basis="umap", color=["cell_type_3"] + list(signatures)[:5], ncols=3, cmap="magma", vmax="p99", frameon=False)
+```
+
+```{python}
+sc.pl.embedding(b, basis="umap", color=["MS4A1", "IGHD", "TNFRSF13B", "RGS13", "FCRL5", "ITGAX", "CD83", "MKI67", "NFkB_IEG"],
+                ncols=3, cmap="magma", vmax="p99", frameon=False)
+```
+
+Markers per state (colour: mean expression scaled per gene; dot size: fraction of cells with the gene detected):
+
+```{python}
+state_markers = {
+    "B": ["MS4A1", "PAX5", "CD19"], "naive": ["IGHD", "IL4R", "FCER2", "BACH2"], "memory": ["TNFRSF13B", "BANK1", "CCSER1"],
+    "GC": ["RGS13", "BCL6", "AICDA", "LPP"], "atypical": ["FCRL5", "ITGAX", "SOX5", "ZEB2"], "activated": ["CD83", "NR4A3", "REL", "BIRC3"],
+    "cycling": ["MKI67", "TOP2A"], "PC": ["PRDM1", "XBP1", "SDC1", "MZB1", "TXNDC5"], "NF-kB": ["NFKBIA", "TNFAIP3", "MIR155HG"],
+    "heat shock": ["HSPA1A", "DNAJB1"], "ambient": ["COL1A2", "CALD1", "PIGR"], "T": ["CD247", "FYN"],
+}
+dp = sc.pl.dotplot(adata, state_markers, groupby="state", standard_scale="var", cmap="magma_r", return_fig=True)
+dp.savefig(f"{figdir}/dotplot_states.pdf")
+dp.show()
+```
+
+Cells per sample and state:
+
+```{python}
+counts = pd.crosstab(adata.obs["sample"], adata.obs["state"])
+counts.to_csv(f"{resdir}/cells_per_sample_state.csv")
+counts
+```
+
+```{python}
+adata.write_h5ad(f"{resdir}/b_plasma.h5ad")
+```
+
+# Composition within patients
+
+```{python}
+clin = pd.read_csv("../../KKIK_crossmodalities/metadata/KKIK_samples_all_modalities.csv")
+clin = clin[clin["modality"] == "scRNAseq_PARSE"].copy()
+clin["sample"] = clin["sample_id"].replace({"KS2015_T3_1": "KS2015_T3"})  # Parse sample name
+clin = clin.set_index("sample")
+clin["Mayo"] = pd.to_numeric(clin["endo_desc_sigmoid"], errors="coerce")
+clin["days"] = (pd.to_datetime(clin["visit_date"]) - pd.to_datetime(clin["baseline_date"])).dt.days
+biopsies = clin.index[~clin["colectomy_specimen_master"] & ~clin["after_colectomy"]].intersection(counts.index)
+assert (clin.loc[biopsies, "region"] == "sigmoid_colon").all()
+mixed = clin.loc[biopsies].groupby(["patient_id", "visit_date"])["inflammation"].transform("nunique") > 1
+paired_non_inflamed = biopsies[(mixed & (clin.loc[biopsies, "inflammation"] == "non_inflamed")).values]
+pid = clin["patient_id"].astype(str)
+patients = sorted(pid.loc[biopsies].unique())
+pat_cols = dict(zip(patients, [c for i, c in enumerate(tab10) if i not in (0, 3)]))
+variables = ["albumin", "Mayo", "days"]
+print(len(biopsies), "pre-colectomy biopsies; paired non-inflamed:", paired_non_inflamed.tolist())
+```
+
+State fractions within the plasma cells (PC_ambient left out) and within the B cells (doublets left out), in the 22 pre-colectomy biopsies, with patients joined in time order. Biopsies with fewer than 30 cells in the compartment are left out (their fractions are too noisy).
+
+```{python}
+#| fig-width: 18
+#| fig-height: 9
+groups = {"plasma cells": [s for s in pc_states if s != "PC_ambient"], "B cells": b_states}
+min_cells = 30
+fractions, clr = {}, {}
+for g, sts in groups.items():
+    c = counts.loc[biopsies, sts]
+    c = c[c.sum(1) >= min_cells]
+    fractions[g] = c.div(c.sum(1), axis=0)
+    lc = np.log(c + 0.5)
+    clr[g] = lc.sub(lc.mean(1), axis=0)
+    print(f"{g}: {len(c)} biopsies with >= {min_cells} cells (left out: {sorted(set(biopsies) - set(c.index))})")
+order = clin.loc[biopsies].sort_values(["patient_id", "visit_date"]).index
+d = pd.concat({g: f.reset_index(names="sample").melt(id_vars="sample", var_name="state", value_name="fraction")
+               for g, f in fractions.items()}, names=["group"]).reset_index(level=0)
+d["sample"] = pd.Categorical(d["sample"], order)
+d["state"] = pd.Categorical(d["state"], states)
+d["group"] = pd.Categorical(d["group"], list(groups))
+p = (gg.ggplot(d, gg.aes("sample", "fraction", fill="state"))
+     + gg.geom_col()
+     + gg.facet_wrap("group", ncol=1)
+     + gg.scale_fill_manual(values=state_cols)
+     + gg.labs(x="", y="fraction of compartment", fill="")
+     + gg.theme_bw() + my_theme + gg.theme(figure_size=(18, 9), axis_text_x=gg.element_text(rotation=90, size=11)))
+p.save(f"{figdir}/state_fractions.pdf", verbose=False)
+p
+```
+
+Repeated-measures correlation (rmcorr) of each CLR-transformed state proportion with albumin, the sigmoid Mayo sub-score and days from admission: both centred on the patient mean (patients with at least 2 biopsies with a value), Pearson r of the centred values, df = n − patients − 1 (as in `8_composition`). Exploratory, BH within each compartment and variable. Same-day inflamed / non-inflamed pairs are kept, as in `8_composition`.
+
+```{python}
+def rmcorr(x, y, p_):
+    keep = p_.map(p_.value_counts()) > 1
+    x, y, p_ = x[keep], y[keep], p_[keep]
+    xc, yc = x - x.groupby(p_).transform("mean"), y - y.groupby(p_).transform("mean")
+    r = np.corrcoef(xc, yc)[0, 1]
+    dfree = len(xc) - p_.nunique() - 1
+    return r, 2 * stats.t.sf(abs(r) * np.sqrt(dfree / (1 - r**2)), dfree), len(xc), p_.nunique(), xc, yc
+
+
+rows, centred = [], []
+for g, t in clr.items():
+    for var in variables:
+        x = clin.loc[t.index, var].dropna().astype(float)
+        for st in t.columns:
+            r, pv, n, npat, xc, yc = rmcorr(x, t.loc[x.index, st], pid.loc[x.index])
+            rows.append({"group": g, "state": st, "variable": var, "n": n, "patients": npat, "r_rm": r, "p": pv})
+            centred.append(pd.DataFrame({"group": g, "state": st, "variable": var, "x": xc, "y": yc, "patient_id": pid.loc[xc.index]}))
+comp = pd.DataFrame(rows)
+comp["padj"] = comp.groupby(["group", "variable"])["p"].transform(stats.false_discovery_control)
+comp.to_csv(f"{resdir}/composition_rmcorr.csv", index=False)
+centred = pd.concat(centred).reset_index(names="sample")
+comp.pivot_table(index=["group", "state"], columns="variable", values=["r_rm", "p"]).round(3)
+```
+
+```{python}
+#| fig-width: 9
+#| fig-height: 7
+comp["label"] = comp["r_rm"].round(2).astype(str) + np.where(comp["p"] < 0.05, "*", "")
+comp["state"] = pd.Categorical(comp["state"], states[::-1])
+p = (gg.ggplot(comp, gg.aes("variable", "state", fill="r_rm"))
+     + gg.geom_tile(color="white")
+     + gg.geom_text(gg.aes(label="label"), size=13)
+     + gg.facet_wrap("group", ncol=2, scales="free_y")
+     + gg.scale_fill_gradient2(low=tab10[0], mid="white", high=tab10[3], limits=(-1, 1))
+     + gg.labs(x="", y="", fill="rmcorr r", title="CLR state proportions vs clinical values, within patients (* p < 0.05)")
+     + gg.theme_bw() + my_theme + gg.theme(figure_size=(12, 6)))
+p.save(f"{figdir}/composition_rmcorr.pdf", verbose=False)
+p
+```
+
+Centred CLR proportion against centred albumin and Mayo, with a least-squares line per patient (patients whose value doesn't change have no line):
+
+```{python}
+#| fig-width: 20
+#| fig-height: 16
+def per_patient_lines(df, by):
+    seg = []
+    for key, g in df.groupby(by + ["patient_id"]):
+        if g["x"].nunique() > 1:
+            s, a = np.polyfit(g["x"], g["y"], 1)
+            x0, x1 = g["x"].min(), g["x"].max()
+            seg.append(dict(zip(by + ["patient_id"], key)) | {"x0": x0, "x1": x1, "y0": a + s * x0, "y1": a + s * x1})
+    return pd.DataFrame(seg)
+
+
+for var in ["albumin", "Mayo"]:
+    d = centred[centred["variable"] == var].copy()
+    st = comp[comp["variable"] == var].set_index("state")
+    d["panel"] = d["state"] + "\nr " + d["state"].map(st["r_rm"]).round(2).astype(str) + ", p " + d["state"].map(st["p"]).map("{:.2g}".format)
+    d["panel"] = pd.Categorical(d["panel"], [p_ for s in states for p_ in d.loc[d["state"] == s, "panel"].unique()])
+    seg = per_patient_lines(d, ["panel"])
+    p = (gg.ggplot(d, gg.aes("x", "y"))
+         + gg.geom_hline(yintercept=0, color="lightgrey")
+         + gg.geom_vline(xintercept=0, color="lightgrey")
+         + gg.geom_segment(gg.aes(x="x0", xend="x1", y="y0", yend="y1", color="patient_id"), data=seg, size=0.8)
+         + gg.geom_point(gg.aes(color="patient_id"), size=3)
+         + gg.facet_wrap("panel", ncol=5, scales="free_y")
+         + gg.scale_color_manual(values=pat_cols)
+         + gg.labs(x=f"{var} (centred per patient)", y="CLR proportion (centred per patient)", color="patient")
+         + gg.theme_bw() + my_theme + gg.theme(figure_size=(20, 9), strip_text=gg.element_text(size=13)))
+    p.save(f"{figdir}/composition_centred_vs_{var}.pdf", verbose=False)
+    p.show()
+```
+
+# Expression within states
+
+Pseudobulk (sum of counts) per pre-colectomy biopsy and state, at least 20 cells and 1,000 counts, as in `10_programs`. States with fewer than 6 usable biopsies are skipped. For albumin and Mayo the non-inflamed biopsy of a visit that also has an inflamed one is left out (KS2102_T3_2, KS2110_T1_2), and only patients with at least 2 biopsies are used, so the patient term leaves only within-patient information.
+
+- PyDESeq2 `~ patient_id + variable`, Wald test, BH.
+- Per-sample PROGENy (ULM on log-normalised pseudobulks, top 500 genes): `activity ~ C(patient_id) + variable`, BH over pathways within each state and variable.
+- **MOFA Factor 1 driver score**: mean z-score (across biopsies) of the log-normalised expression of the PROGENy NF-κB / TNFα / JAK-STAT targets that drive the Factor 1 enrichment of the immune `cell_type_2` centred MOFA (`9_mcastra_MSA_centred_immune_ct2`), tested in the same way. Computed for each state and for all plasma cells / all B cells together, to tell a change inside a state from a change in the mix of states.
+
+```{python}
+cnt = adata[adata.obs["sample"].isin(biopsies) & ~adata.obs["state"].isin(["PC_ambient", "Doublet_T", "Doublet_stromal"])].copy()
+cnt.X = cnt.layers["counts"].copy()
+cnt.obs = cnt.obs.join(clin[["Mayo", "albumin", "inflammation"]], on="sample")
+cnt.obs["lineage"] = np.where(cnt.obs["state"].astype(str).str.startswith("B_"), "all B cells", "all plasma cells")
+units = {s: ("state", s) for s in pc_states + b_states if s != "PC_ambient"} | {l: ("lineage", l) for l in ["all plasma cells", "all B cells"]}
+ig = re.compile(r"^(IG[HKL][VDJC]|IGH[AGMDE]\d?$|JCHAIN$)")
+pbs, results, design_n = {}, {}, []
+for u, (col, val) in units.items():
+    pb = dc.pp.pseudobulk(cnt[cnt.obs[col] == val], sample_col="sample", groups_col=None, mode="sum")
+    dc.pp.filter_samples(pb, min_cells=20, min_counts=1000)
+    if pb.n_obs < 6:
+        design_n.append({"unit": u, "variable": "-", "samples": pb.n_obs})
+        continue
+    if u.startswith("B_") or u == "all B cells":
+        pb = pb[:, [g for g in pb.var_names if not ig.match(g)]].copy()
+    dc.pp.filter_by_expr(pb, min_count=10, min_total_count=15, large_n=10, min_prop=0.7)
+    dc.pp.filter_by_prop(pb, min_prop=0.1, min_smpls=2)
+    pbs[u] = pb
+    for var in ["albumin", "Mayo"]:
+        sub = pb[~pb.obs_names.isin(paired_non_inflamed) & pb.obs[var].notna()].copy()
+        sub = sub[sub.obs["patient_id"].map(sub.obs["patient_id"].value_counts()) > 1].copy()
+        sub.obs["patient_id"] = sub.obs["patient_id"].astype(str)
+        sub.obs[var] = sub.obs[var].astype(float)
+        design_n.append({"unit": u, "variable": var, "samples": sub.n_obs, "patients": sub.obs["patient_id"].nunique(), "genes": sub.n_vars})
+        if sub.n_obs < 6:
+            continue
+        dds = DeseqDataSet(adata=sub, design=f"~patient_id + {var}", refit_cooks=True, inference=inference, quiet=True)
+        dds.deseq2()
+        st = DeseqStats(dds, contrast=(dds.obsm["design_matrix"].columns == var).astype(float), inference=inference, quiet=True)
+        st.summary()
+        res = st.results_df.sort_values("pvalue")
+        res.to_csv(f"{resdir}/deseq2_{u.replace(' ', '_')}_{var}.csv")
+        results[(u, var)] = res
+design_n = pd.DataFrame(design_n)
+design_n["genes padj < 0.1"] = [int((results[(u, v)]["padj"] < 0.1).sum()) if (u, v) in results else np.nan
+                                for u, v in zip(design_n["unit"], design_n["variable"])]
+design_n
+```
+
+Genes with padj < 0.1 (log2 fold change per g/L of albumin or per Mayo point):
+
+```{python}
+sig = pd.concat({k: r.loc[r["padj"] < 0.1, ["baseMean", "log2FoldChange", "stat", "padj"]] for k, r in results.items()},
+                names=["unit", "variable", "gene"])
+sig.to_csv(f"{resdir}/deseq2_significant.csv")
+sig.round(3)
+```
+
+```{python}
+#| fig-width: 20
+#| fig-height: 9
+vol = pd.concat(results, names=["unit", "variable", "gene"]).reset_index()
+vol["significant"] = vol["padj"] < 0.1
+vol["mlog10p"] = -np.log10(vol["pvalue"])
+vol["unit"] = pd.Categorical(vol["unit"], list(units))
+lab = vol[vol["significant"]].sort_values("pvalue").groupby(["unit", "variable"], observed=True).head(8)
+p = (gg.ggplot(vol, gg.aes("log2FoldChange", "mlog10p", color="significant"))
+     + gg.geom_point(size=1, alpha=0.6)
+     + gg.geom_text(gg.aes(label="gene"), data=lab, size=9, color="black", adjust_text={"arrowprops": {"arrowstyle": "-", "lw": 0.3}})
+     + gg.scale_color_manual(values={False: "lightgrey", True: tab10[3]})
+     + gg.facet_grid("variable ~ unit", scales="free")
+     + gg.labs(x="log2 fold change (per g/L albumin, per Mayo point)", y="-log10 p", color="padj < 0.1")
+     + gg.theme_bw() + my_theme + gg.theme(figure_size=(min(2.4 * vol["unit"].nunique(), 25), 9), strip_text=gg.element_text(size=10)))
+p.save(f"{figdir}/volcano.pdf", verbose=False, limitsize=False)
+p
+```
+
+## Per-sample PROGENy and the Factor 1 driver score
+
+```{python}
+drivers = ["BIRC3", "BIRC2", "CFLAR", "TRAF3", "PELI1", "IFIH1", "IFNAR2", "TAPBP", "CTSS", "EHD1",  # PC_IgA
+           "NFKBIZ", "MAP3K8", "GCH1", "PMAIP1", "GBP5", "CCL5", "STX11", "IL7R"]  # T_ILC_NK
+progeny = dc.op.progeny(organism="human", top=500)
+rows, scores = [], []
+for u, pb in pbs.items():
+    x = pb.copy()
+    sc.pp.normalize_total(x, target_sum=1e4)
+    sc.pp.log1p(x)
+    df = pd.DataFrame(x.X, index=x.obs_names, columns=x.var_names)
+    acts, _ = dc.mt.ulm(data=df, net=progeny)
+    g = [d_ for d_ in drivers if d_ in df.columns]
+    acts["Factor1_drivers"] = ((df[g] - df[g].mean()) / df[g].std()).mean(1)
+    scores.append(acts.assign(unit=u, n_drivers=len(g)).join(x.obs[["patient_id", "albumin", "Mayo"]]))
+    for var in ["albumin", "Mayo"]:
+        if (u, var) not in results:
+            continue
+        d = acts.join(x.obs[["patient_id", var]]).dropna(subset=[var])
+        d = d[~d.index.isin(paired_non_inflamed)]
+        d = d[d["patient_id"].map(d["patient_id"].value_counts()) > 1].astype({var: float, "patient_id": str})
+        for pw in acts.columns:
+            fit = smf.ols(f"Q('{pw}') ~ C(patient_id) + {var}", data=d).fit()
+            rows.append({"unit": u, "variable": var, "pathway": pw, "n": len(d), "t": fit.tvalues[var], "p": fit.pvalues[var]})
+pw_lm = pd.DataFrame(rows)
+pw_lm["padj"] = pw_lm.groupby(["unit", "variable"])["p"].transform(stats.false_discovery_control)
+pw_lm.to_csv(f"{resdir}/progeny_per_sample_lm.csv", index=False)
+pd.concat(scores).to_csv(f"{resdir}/progeny_per_sample.csv")
+pw_lm.loc[pw_lm["pathway"] == "Factor1_drivers"].round(3)
+```
+
+t of the variable in `activity ~ C(patient_id) + variable` (per g/L albumin, per Mayo point); `*` BH p < 0.05, `.` BH p < 0.1 (the driver score is in the same BH family as the pathways):
+
+```{python}
+#| fig-width: 18
+#| fig-height: 10
+pw_lm["label"] = pw_lm["t"].round(1).astype(str) + np.select([pw_lm["padj"] < 0.05, pw_lm["padj"] < 0.1], ["*", "."], "")
+pw_lm["unit"] = pd.Categorical(pw_lm["unit"], list(units)[::-1])
+lim = min(pw_lm["t"].abs().max(), 6)
+p = (gg.ggplot(pw_lm, gg.aes("pathway", "unit", fill="t"))
+     + gg.geom_tile(color="white")
+     + gg.geom_text(gg.aes(label="label"), size=11)
+     + gg.facet_wrap("~variable", ncol=1)
+     + gg.scale_fill_gradient2(low=tab10[0], mid="white", high=tab10[3], limits=(-lim, lim), oob=squish)
+     + gg.labs(x="", y="", fill="t")
+     + gg.theme_bw() + my_theme + gg.theme(figure_size=(18, 10), axis_text_x=gg.element_text(rotation=45, ha="right")))
+p.save(f"{figdir}/progeny_per_sample_lm.pdf", verbose=False)
+p
+```
+
+Factor 1 driver score against albumin, both centred per patient, per state and for the whole plasma cell / B cell compartment:
+
+```{python}
+#| fig-width: 20
+#| fig-height: 9
+sc_df = pd.concat(scores).reset_index(names="sample")
+sc_df = sc_df[~sc_df["sample"].isin(paired_non_inflamed)].dropna(subset=["albumin"])
+sc_df = sc_df[sc_df.groupby("unit")["patient_id"].transform(lambda s: s.map(s.value_counts())) > 1]
+sc_df["patient_id"] = sc_df["patient_id"].astype(str)
+sc_df["x"] = sc_df["albumin"] - sc_df.groupby(["unit", "patient_id"])["albumin"].transform("mean")
+sc_df["y"] = sc_df["Factor1_drivers"] - sc_df.groupby(["unit", "patient_id"])["Factor1_drivers"].transform("mean")
+st = pw_lm[(pw_lm["pathway"] == "Factor1_drivers") & (pw_lm["variable"] == "albumin")].astype({"unit": str}).set_index("unit")
+sc_df = sc_df[sc_df["unit"].isin(st.index)]  # tested units only
+sc_df["panel"] = sc_df["unit"] + "\nt " + sc_df["unit"].map(st["t"]).round(2).astype(str) + ", p " + sc_df["unit"].map(st["p"]).map("{:.2g}".format)
+sc_df["panel"] = pd.Categorical(sc_df["panel"], [p_ for u in units for p_ in sc_df.loc[sc_df["unit"] == u, "panel"].unique()])
+seg = per_patient_lines(sc_df, ["panel"])
+p = (gg.ggplot(sc_df, gg.aes("x", "y"))
+     + gg.geom_hline(yintercept=0, color="lightgrey")
+     + gg.geom_vline(xintercept=0, color="lightgrey")
+     + gg.geom_segment(gg.aes(x="x0", xend="x1", y="y0", yend="y1", color="patient_id"), data=seg, size=0.8)
+     + gg.geom_point(gg.aes(color="patient_id"), size=3)
+     + gg.facet_wrap("panel", ncol=5)
+     + gg.scale_color_manual(values=pat_cols)
+     + gg.labs(x="albumin (centred per patient)", y="Factor 1 driver score (centred per patient)", color="patient")
+     + gg.theme_bw() + my_theme + gg.theme(figure_size=(20, 9), strip_text=gg.element_text(size=13)))
+p.save(f"{figdir}/factor1_drivers_vs_albumin.pdf", verbose=False)
+p
+```
+
+# Session info
+
+```{python}
+session_info.show()
+```

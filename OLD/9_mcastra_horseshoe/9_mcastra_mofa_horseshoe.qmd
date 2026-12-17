@@ -1,0 +1,276 @@
+---
+title: "Immune multicellular factors (MOFA-FLEX, horseshoe prior, K = 15) and clinical associations"
+author: "Martín Suárez Álvarez"
+date: today
+format:
+    html:
+        embed-resources: true
+        code-fold: true
+        theme: minty
+        toc: true
+jupyter: kkik_parse
+---
+
+# Pre
+
+::: {.callout-note}
+The `uv` python interpreter lives in `~/minstallation/.venvs/KKIK_parse/bin/python`
+
+Render from the project root after `7_merge`:
+
+```bash
+bash 9_mcastra/run_mcastra_mofa_horseshoe.sh
+```
+:::
+
+New start of the MOFA analysis (the earlier models are in `OLD/9_mcastra`). Each sample is one observation and each **immune** `cell_type_2` type is one view, holding the pseudobulk expression of that cell type in the sample. There is no composition view. The views are not centred on the patient mean, so the factors can describe differences between patients as well as changes within a patient.
+
+The weights have a **horseshoe prior**. It shrinks most weights strongly towards 0 while letting a few stay large, at three levels: globally, per factor and view, and per weight. A factor that a view does not need is shrunk to near 0 in that view, so K acts as an upper limit. One model with K = 15 is fitted for exploration (a scan over K and seeds was too slow). A factor counts as active if it explains at least 5% of the variance of some view; with n = 22 samples about 1/(n − 1) ≈ 5% of a view can be fitted by any factor.
+
+The view construction follows the [Get started (MOFA) tutorial](https://saezlab.github.io/mc-astra/notebooks/GetStarted_MOFA/) of mc-ASTRA. Only pre-colectomy biopsies are used: the colectomy specimens (KS2015_T3, KS2015_T3_2) and post-colectomy rectal stump samples (KS2015_T4, KS2107_T3, KS2201_T3) are excluded. Immunoglobulin genes (IGH/IGK/IGL, JCHAIN) are removed from all views except the plasma cells (PC_*), where they are mostly ambient plasma cell transcripts.
+
+```{python}
+import warnings
+warnings.filterwarnings("ignore", category=FutureWarning)
+warnings.filterwarnings("ignore", category=UserWarning)
+warnings.filterwarnings("ignore", category=RuntimeWarning)
+warnings.filterwarnings("ignore", category=SyntaxWarning)
+
+import math
+import os
+import re
+import decoupler as dc
+import matplotlib.colors as mcolors
+import matplotlib.pyplot as plt
+import mc_astra as mca
+import mofaflex as mf
+import mudata as md
+import numpy as np
+import pandas as pd
+import plotnine as gg
+import scanpy as sc
+import session_info
+from scipy import stats
+
+plt.rcParams["font.sans-serif"] = "Nimbus sans"
+my_theme = gg.theme(
+    text=gg.element_text(family="Nimbus sans"),
+    panel_grid_major=gg.element_blank(),
+    panel_grid_minor=gg.element_blank(),
+    panel_border=gg.element_rect(color="black", fill="none", size=0.5 * 72.27 / 25.4),
+    panel_background=gg.element_blank(),
+    legend_text=gg.element_text(size=16),
+    legend_title=gg.element_text(size=16),
+    axis_title=gg.element_text(size=16),
+    axis_text=gg.element_text(size=16, color="black"),
+    axis_line=gg.element_blank(),
+    plot_title=gg.element_text(size=16),
+    strip_background=gg.element_blank(),
+    strip_text=gg.element_text(size=16),
+)
+tab10 = [mcolors.to_hex(c) for c in plt.cm.tab10.colors]
+step = "9_mcastra"
+resdir, figdir = f"{step}/outputs/files", f"{step}/outputs/figures"
+os.makedirs(resdir, exist_ok=True)
+os.makedirs(figdir, exist_ok=True)
+k = 15
+clin_vars = {"mayo_segment": "Mayo (segment)", "albumin": "Albumin"}
+```
+
+# Data
+
+```{python}
+clin = pd.read_csv("../../KKIK_crossmodalities/metadata/KKIK_samples_all_modalities.csv")
+clin = clin[clin["modality"] == "scRNAseq_PARSE"].copy()
+clin["sample"] = clin["sample_id"].replace({"KS2015_T3_1": "KS2015_T3"})  # Parse sample name
+clin = clin.set_index("sample")
+clin["mayo_segment"] = pd.to_numeric(clin["endo_desc_sigmoid"], errors="coerce")  # all kept biopsies are sigmoid
+keep = clin.index[~clin["colectomy_specimen_master"] & ~clin["after_colectomy"]]
+
+adata = sc.read_h5ad("7_merge/outputs/files/sc.h5ad")
+adata = adata[adata.obs["sample"].isin(keep) & (adata.obs["cell_type_1"] == "Immune")].copy()
+print(adata.n_obs, "cells,", adata.obs["sample"].nunique(), "samples,", adata.obs["patient_id"].nunique(), "patients")
+```
+
+# Views: pseudobulk per sample and cell type
+
+Raw counts (`counts` layer) summed per sample and `cell_type_2`.
+
+```{python}
+metadata = mca.up.extract_metadata_from_obs(obs=adata.obs, groupby="sample", sort=False)
+pdata = dc.pp.pseudobulk(adata, sample_col="sample", groups_col="cell_type_2", layer="counts")
+```
+
+## Background genes of each cell type
+
+Marker genes of the other immune cell types detected in a view (ambient RNA or doublets), removed from the views before fitting.
+
+```{python}
+contaminants_dict = mca.up.get_contaminant_genes(pdata, view_group="cell_type_2", min_count=10, min_total_count=20,
+                                                 large_n=10, min_prop=0.4, lfc_threshold=3, p_threshold=0.001)
+{ct: len(genes) for ct, genes in contaminants_dict.items()}
+```
+
+```{python}
+pdata.obs = pdata.obs.set_index("sample", drop=False)
+pdata.obs.index.name = None
+anndata_dict = mca.up.split_anndata_by_celltype(pdata=pdata, grouping="cell_type_2")
+for ad_v in anndata_dict.values():
+    ad_v.var["total_counts"] = np.asarray(ad_v.X.sum(axis=0)).ravel()
+```
+
+## Sample filtering
+
+A pseudobulk profile needs at least 20 cells; a view needs at least 40% of the samples.
+
+```{python}
+mca.up.filt.filter_anndata_by_ncells(anndata_dict, min_cells=20)
+min_samples = math.trunc(len(metadata.index) * 0.4)
+mca.pl.plot_view_samples(anndata_dict, min_samples=min_samples)
+mca.up.filt.filter_views_by_samples(anndata_dict, min_rows=min_samples)
+```
+
+## Gene filtering and normalisation
+
+Genes with at least 20 counts in at least 40% of the samples of the view; views need at least 100 genes. Counts are normalised to CPM, log-transformed and centred, and the highly variable genes of each view are kept. Samples need at least 2 views.
+
+```{python}
+mca.up.filt.filter_genes_byexpr(anndata_dict, min_count=20, min_prop=0.4)
+mca.up.filt.filter_views_by_genes(anndata_dict, min_genes_per_view=100)
+mca.up.filt.filter_samples_by_coverage(anndata_dict, threshold=0, min_prop=0.90)
+mca.up.filt.filter_views_by_samples(anndata_dict, min_rows=min_samples)
+mca.up.utils.save_raw_counts(anndata_dict, layer_name="raw_counts")
+mca.up.norm_log(anndata_dict, target_sum=1e6, exclude_highly_expressed=False, max_value=None, center=True)
+mca.up.filter_hvgs(anndata_dict, groupby=None, ngroups_cut=None)
+mca.up.filter_smpls_by_nview(anndata_dict, min_views=2)
+```
+
+Remove the background genes, and the immunoglobulin genes from the views other than plasma cells:
+
+```{python}
+ig_genes = [g for g in pdata.var_names if re.match(r"^(IG[HKL][VJ]|IG[KL]C|IGH[AGME]\d?$|IGHD$|JCHAIN$)", g)]
+for view in [v for v in contaminants_dict if not v.startswith("PC_")]:
+    contaminants_dict[view] = list(set(contaminants_dict[view]) | set(ig_genes))
+contaminants_dict = {ct: genes for ct, genes in contaminants_dict.items() if ct in anndata_dict}
+mca.up.filter_genes_by_celltype(anndata_dict, contaminants_dict)
+views = pd.DataFrame({v: {"samples": a.n_obs, "genes": a.n_vars} for v, a in anndata_dict.items()}).T
+views
+```
+
+# Model (K = 15)
+
+One fit with K = 15 (seed 42). K = 15 is an upper limit: with 22 samples, at most about 21 factors can be estimated, and the horseshoe should shrink the factors that are not needed to an R² near 0.
+
+```{python}
+mca.up.utils.append_view_to_var(anndata_dict)
+mdata = md.MuData(anndata_dict)
+model = mf.terms.MofaFlex(n_factors=k, weight_prior="Horseshoe", init_factors="pca")
+model.fit(mdata, seed=42, save_path=False, lr=0.01, early_stopper_patience=1000, likelihoods="Normal")
+r2 = model.get_r2("term", ordered=False).rename(columns={"component": "factor"})
+r2["R2"] *= 100
+scores = pd.concat(model.get_factors().values())
+weights = {v: (w if str(w.columns[0]).startswith("Factor") else w.T) for v, w in model.get_weights().items()}  # genes x factors
+factors = [f"Factor {i + 1}" for i in range(k)]
+r2.to_csv(f"{resdir}/immune_horseshoe_K{k}_r2.csv", index=False)
+scores.to_csv(f"{resdir}/immune_horseshoe_K{k}_scores.csv")
+pd.concat({v: w for v, w in weights.items()}, names=["view", "gene"]).to_csv(f"{resdir}/immune_horseshoe_K{k}_weights.csv")
+active = r2.groupby("factor")["R2"].max().reindex(factors).round(1)
+print("Active factors (R² ≥ 5% in a view):", (active >= 5).sum(), "of", k)
+```
+
+# Clinical associations
+
+Factor scores and clinical values are both centred on the patient mean (patients with at least 2 samples with a value) and correlated (Spearman). Only changes within a patient count, so differences between patients (outcome, IgA deficiency of KS2208, etc.) cannot drive an association. BH over the factors for each variable. The centring removes one degree of freedom per patient that the Spearman test does not subtract, so the p-values are somewhat optimistic.
+
+```{python}
+assoc, centred = [], {}
+for var in clin_vars:
+    d = scores.join(clin[[var, "patient_id"]]).dropna(subset=[var])
+    d = d[d["patient_id"].map(d["patient_id"].value_counts()) > 1]
+    c = d.drop(columns="patient_id") - d.drop(columns="patient_id").groupby(d["patient_id"]).transform("mean")
+    centred[var] = c.assign(patient_id=d["patient_id"])
+    for fac in factors:
+        rho, p = stats.spearmanr(c[fac], c[var])
+        assoc.append({"factor": fac, "variable": var, "rho": rho, "p": p, "n": len(d), "patients": d["patient_id"].nunique()})
+assoc = pd.DataFrame(assoc)
+assoc["padj"] = assoc.groupby("variable")["p"].transform(stats.false_discovery_control)
+assoc.to_csv(f"{resdir}/immune_horseshoe_K{k}_assoc.csv", index=False)
+tab = assoc.pivot(index="factor", columns="variable", values=["rho", "padj"]).reindex(factors)
+tab.columns = [f"{v} {m}" for m, v in tab.columns]
+tab.join(active.rename("max R² (%)")).round(3)
+```
+
+R² of each factor in each view (top) and its within-patient Spearman rho with Mayo and albumin (bottom; `*` BH p < 0.05, `.` BH p < 0.1).
+
+```{python}
+#| fig-width: 16
+#| fig-height: 7
+r, a = r2.copy(), assoc.copy()
+r["factor"], a["factor"] = pd.Categorical(r["factor"], factors), pd.Categorical(a["factor"], factors)
+r["text_col"] = np.where(r["R2"] > r["R2"].max() * 0.6, "white", "black")
+a["row"] = a["variable"].map(clin_vars)
+a["label"] = a["rho"].round(2).astype(str) + np.select([a["padj"] < 0.05, a["padj"] < 0.1], ["*", "."], "")
+w = 2 + 0.9 * k
+top = (gg.ggplot(r, gg.aes("factor", "view", fill="R2"))
+       + gg.geom_tile(color="white")
+       + gg.geom_text(gg.aes(label="R2", color="text_col"), format_string="{:.0f}", size=11)
+       + gg.scale_color_identity() + gg.scale_fill_cmap("magma_r")
+       + gg.labs(x="", y="", fill="R² (%)", title=f"K = {k}, seed 42")
+       + gg.theme_bw() + my_theme + gg.theme(figure_size=(w, 4), axis_text_x=gg.element_blank()))
+bottom = (gg.ggplot(a, gg.aes("factor", "row", fill="rho"))
+          + gg.geom_tile(color="white")
+          + gg.geom_text(gg.aes(label="label"), size=11)
+          + gg.scale_fill_gradient2(low=tab10[0], mid="white", high=tab10[3], limits=(-1, 1))
+          + gg.labs(x="", y="", fill="rho\n(within\npatients)")
+          + gg.theme_bw() + my_theme + gg.theme(figure_size=(w, 1.8), axis_text_x=gg.element_text(rotation=45, ha="right")))
+p = top / bottom
+p.save(f"{figdir}/immune_horseshoe_K{k}.pdf", verbose=False)
+p
+```
+
+## Centred factor scores vs clinical values
+
+The three factors with the strongest association (smallest p) per variable, coloured by patient.
+
+```{python}
+#| fig-width: 16
+#| fig-height: 10
+pat_cols = dict(zip(sorted(clin["patient_id"].unique()), [c for i, c in enumerate(tab10) if i not in (0, 3)]))
+long = []
+for var, c in centred.items():
+    for fac in assoc[assoc["variable"] == var].nsmallest(3, "p")["factor"]:
+        long.append(pd.DataFrame({"score": c[fac], "value": c[var], "patient_id": c["patient_id"],
+                                  "panel": f"{clin_vars[var]}\n{fac}"}))
+long = pd.concat(long)
+p = (gg.ggplot(long, gg.aes("value", "score"))
+     + gg.geom_smooth(method="lm", se=False, color="grey")
+     + gg.geom_point(gg.aes(color="patient_id"), size=3)
+     + gg.facet_wrap("panel", scales="free", ncol=3)
+     + gg.scale_color_manual(values=pat_cols)
+     + gg.labs(x="Clinical value (centred on patient mean)", y="Factor score (centred)", color="Patient")
+     + gg.theme_bw() + my_theme + gg.theme(figure_size=(16, 10)))
+p.save(f"{figdir}/immune_horseshoe_K{k}_scatter.pdf", verbose=False)
+p
+```
+
+# Factor weights
+
+Top 10 genes by absolute weight per factor and view, for the active factors (positive weight = higher expression with higher factor score). Full weights in `immune_horseshoe_K15_weights.csv`.
+
+```{python}
+#| output: asis
+print("::: {.panel-tabset}\n")
+for fac in active[active >= 5].index:
+    print(f"\n### {fac}\n")
+    views_fac = r2[(r2["factor"] == fac) & (r2["R2"] >= 5)].sort_values("R2", ascending=False)
+    tops = {f"{row.view} ({row.R2:.0f}%)": weights[row.view][fac].sort_values(key=abs, ascending=False).head(10).round(2)
+            for row in views_fac.itertuples()}
+    print(pd.DataFrame({v: [f"{g.split(':', 1)[-1]} {x:+.2f}" for g, x in t.items()] for v, t in tops.items()}).to_html(index=False))
+print("\n:::\n")
+```
+
+# Session info
+
+```{python}
+session_info.show()
+```

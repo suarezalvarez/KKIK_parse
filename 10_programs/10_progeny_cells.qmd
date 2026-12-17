@@ -1,0 +1,347 @@
+---
+title: "PROGENy per cell: pathway activity over time and with albumin and Mayo"
+author: "Martín Suárez Álvarez"
+date: today
+format:
+    html:
+        embed-resources: true
+        code-fold: true
+        theme: minty
+        toc: true
+jupyter: kkik_parse
+---
+
+# Pre
+
+::: {.callout-note}
+Quick check. Render from the project root after `7_merge`:
+
+```bash
+setsid nohup bash 10_programs/run_progeny_cells.sh > 10_programs/nh_progeny_cells.out 2>&1 & disown
+```
+:::
+
+PROGENy pathway activities (top 500 genes per pathway) scored **per cell** with decoupler ULM on the log-normalised counts of the whole dataset, then averaged per biopsy and compartment (`cell_type_1`) or cell type (`cell_type_2`; at least 20 cells). Focus on TNFα, JAK-STAT and NF-κB.
+
+- **Over time**: mean activity per biopsy against days from admission, one line per patient.
+- **Albumin and sigmoid Mayo**: repeated-measures correlation (rmcorr; both centred on the patient mean, patients with ≥ 2 biopsies, df = n − patients − 1), as in `8_composition`. The non-inflamed biopsy of the same-day pairs (KS2102_T3_2, KS2110_T1_2) is left out of the albumin, Mayo and days tests (it shares the visit's values but is a different tissue state); it is shown in the time plots.
+- Pre-colectomy biopsies only (22).
+
+The per-pseudobulk PROGENy of `10_immune_programs` is the more robust test for the immune cell types; this notebook covers all compartments at the cell level and shows the trajectories.
+
+```{python}
+import os
+import re
+import warnings
+
+warnings.filterwarnings("ignore")
+import decoupler as dc
+import matplotlib.colors as mcolors
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+import plotnine as gg
+import scanpy as sc
+import session_info
+from scipy import stats
+
+plt.rcParams["font.sans-serif"] = "Nimbus sans"
+my_theme = gg.theme(
+    text=gg.element_text(family="Nimbus sans"),
+    panel_grid_major=gg.element_blank(),
+    panel_grid_minor=gg.element_blank(),
+    panel_border=gg.element_rect(color="black", fill="none", size=0.5 * 72.27 / 25.4),
+    panel_background=gg.element_blank(),
+    legend_text=gg.element_text(size=16),
+    legend_title=gg.element_text(size=16),
+    axis_title=gg.element_text(size=16),
+    axis_text=gg.element_text(size=16, color="black"),
+    axis_line=gg.element_blank(),
+    plot_title=gg.element_text(size=16),
+    strip_background=gg.element_blank(),
+    strip_text=gg.element_text(size=16),
+)
+tab10 = [mcolors.to_hex(c) for c in plt.cm.tab10.colors]
+step = "10_programs"
+resdir, figdir = f"{step}/outputs/files/progeny_cells", f"{step}/outputs/figures/progeny_cells"
+os.makedirs(resdir, exist_ok=True)
+os.makedirs(figdir, exist_ok=True)
+focus = ["TNFa", "JAK-STAT", "NFkB"]
+min_cells = 20
+```
+
+# Data and scoring
+
+```{python}
+clin = pd.read_csv("../../KKIK_crossmodalities/metadata/KKIK_samples_all_modalities.csv")
+clin = clin[clin["modality"] == "scRNAseq_PARSE"].copy()
+clin["sample"] = clin["sample_id"].replace({"KS2015_T3_1": "KS2015_T3"})  # Parse sample name
+clin = clin.set_index("sample")
+clin["Mayo"] = pd.to_numeric(clin["endo_desc_sigmoid"], errors="coerce")
+clin["days"] = (pd.to_datetime(clin["visit_date"]) - pd.to_datetime(clin["baseline_date"])).dt.days
+clin["patient_id"] = clin["patient_id"].astype(str)
+
+adata = sc.read_h5ad("7_merge/outputs/files/sc.h5ad")
+biopsies = clin.index[~clin["colectomy_specimen_master"] & ~clin["after_colectomy"]].intersection(adata.obs["sample"].unique())
+assert (clin.loc[biopsies, "region"] == "sigmoid_colon").all()
+mixed = clin.loc[biopsies].groupby(["patient_id", "visit_date"])["inflammation"].transform("nunique") > 1
+paired_non_inflamed = biopsies[(mixed & (clin.loc[biopsies, "inflammation"] == "non_inflamed")).values]
+adata = adata[adata.obs["sample"].isin(biopsies)].copy()
+adata.X = adata.layers["lognorm"]
+patients = sorted(clin.loc[biopsies, "patient_id"].unique())
+pat_cols = dict(zip(patients, [c for i, c in enumerate(tab10) if i not in (0, 3)]))
+print(adata.n_obs, "cells,", len(biopsies), "biopsies; paired non-inflamed (left out of the tests):", paired_non_inflamed.tolist())
+```
+
+```{python}
+progeny = dc.op.progeny(organism="human", top=500)
+dc.mt.ulm(adata, progeny, tmin=5)
+acts = adata.obsm["score_ulm"]
+pathways = acts.columns.tolist()
+acts.describe().T.round(2)
+```
+
+```{python}
+a_acts = sc.AnnData(acts.values, obs=adata.obs[[]], var=pd.DataFrame(index=pathways), obsm={"umap": adata.obsm["umap_harmony"]})
+sc.pl.embedding(a_acts, basis="umap", color=focus, cmap="RdBu_r", vcenter=0, vmin="p1", vmax="p99", ncols=3, frameon=False)
+```
+
+Mean activity per biopsy:
+
+```{python}
+def per_sample(level):
+    g = adata.obs[["sample", level]].astype(str)
+    n = g.value_counts().rename("cells")
+    m = acts.groupby([g["sample"], g[level]]).mean()
+    m = m.join(n).query("cells >= @min_cells").drop(columns="cells")
+    m = m.reset_index().rename(columns={level: "group"}).melt(id_vars=["sample", "group"], var_name="pathway", value_name="activity")
+    return m.merge(clin[["patient_id", "inflammation", "albumin", "Mayo", "days"]], left_on="sample", right_index=True).assign(level=level)
+
+
+ps = pd.concat([per_sample("cell_type_1"), per_sample("cell_type_2")])
+ps.to_csv(f"{resdir}/progeny_per_sample.csv", index=False)
+ps.groupby(["level", "group"])["sample"].nunique().rename("biopsies").to_frame().T
+```
+
+Wide table for exploration: mean activity per biopsy × `cell_type_2` (one column per pathway), with the cell count (no minimum applied, filter on `n_cells`) and all clinical metadata of the biopsy, plus the activity class and the paired non-inflamed flag.
+
+```{python}
+g = adata.obs[["sample", "cell_type_2"]].astype(str)
+wide = acts.groupby([g["sample"], g["cell_type_2"]]).mean().join(g.value_counts().rename("n_cells")).reset_index()
+meta = clin.loc[biopsies].assign(
+    activity=lambda d: np.select([(d["Mayo"] >= 2) & (d["albumin"] < 35), (d["Mayo"] <= 1) & (d["albumin"] >= 35)], ["active", "quiet"], "mixed"),
+    paired_non_inflamed=lambda d: d.index.isin(paired_non_inflamed))
+wide = wide.merge(meta, left_on="sample", right_index=True, how="left", validate="many_to_one")
+assert wide["patient_id"].notna().all()
+wide.to_csv(f"{resdir}/progeny_per_sample_cell_type_2_clinical.csv", index=False)
+print(wide.shape); wide.groupby("cell_type_2")["n_cells"].describe()[["count", "min", "50%"]]
+```
+
+Selected genes of the TNF, NF-κB, JAK-STAT (including interferon-stimulated genes) and IL-10 axes, plus epithelial inflammation readouts: mean log-normalised expression (`expr`) and fraction of cells with expression > 0 (`frac`) per biopsy × `cell_type_2`, long format with `source` (axis) and `role`, joined to the same clinical metadata.
+
+```{python}
+genes = {
+    "TNF": {"ligand": ["TNF", "LTA", "LTB"], "receptor": ["TNFRSF1A", "TNFRSF1B"],
+            "signalling": ["TRADD", "TRAF1", "TRAF2", "BIRC3", "TNFAIP3"]},
+    "NFkB": {"subunit": ["NFKB1", "NFKB2", "RELA", "RELB", "REL"], "inhibitor": ["NFKBIA", "NFKBIZ"],
+             "target": ["CXCL8", "CXCL1", "CXCL2", "CCL20", "IL1B", "ICAM1", "SOD2"]},
+    "JAK-STAT": {"ligand": ["IFNG", "IL6", "OSM", "IL22"],
+                 "receptor": ["IFNGR1", "IFNGR2", "IFNAR1", "IFNAR2", "IL6R", "IL6ST", "OSMR", "IL22RA1"],
+                 "kinase": ["JAK1", "JAK2", "JAK3", "TYK2"], "transcription_factor": ["STAT1", "STAT2", "STAT3", "IRF1", "IRF9"],
+                 "feedback": ["SOCS1", "SOCS3"],
+                 "ISG_type_I": ["ISG15", "IFITM1", "IFITM2", "IFITM3", "IFI6", "IFI27", "MX1", "OAS1", "IFIT1", "IFIT3"],
+                 "ISG_IFNg": ["GBP1", "CXCL9", "CXCL10", "CXCL11", "IDO1"]},
+    "IL10": {"ligand": ["IL10"], "receptor": ["IL10RA"]},
+    "epithelial_readout": {"target": ["DUOX2", "DUOXA2", "LCN2", "NOS2", "PI3", "CEACAM6", "REG1A", "S100A8", "S100A9"]},
+}
+gene_info = pd.DataFrame([(gn, s, r) for s, d in genes.items() for r, gs in d.items() for gn in gs], columns=["gene", "source", "role"])
+assert gene_info["gene"].is_unique
+missing = gene_info.loc[~gene_info["gene"].isin(adata.var_names), "gene"].tolist()
+print(len(gene_info), "genes; missing from the dataset:", missing)
+gene_info = gene_info[~gene_info["gene"].isin(missing)]
+
+x = adata[:, gene_info["gene"]].X
+x = pd.DataFrame(x.toarray() if hasattr(x, "toarray") else x, index=adata.obs_names, columns=gene_info["gene"])
+keys = [g["sample"], g["cell_type_2"]]
+expr = x.groupby(keys).mean().stack().rename("expr")
+frac = (x > 0).groupby(keys).mean().stack().rename("frac")
+genes_long = (pd.concat([expr, frac], axis=1).reset_index()
+              .merge(gene_info, on="gene").merge(wide[["sample", "cell_type_2", "n_cells"]], on=["sample", "cell_type_2"])
+              .merge(meta, left_on="sample", right_index=True, how="left", validate="many_to_one"))
+assert len(genes_long) == len(wide) * len(gene_info)
+genes_long.to_csv(f"{resdir}/genes_per_sample_cell_type_2_clinical.csv", index=False)
+print(genes_long.shape)
+```
+
+**Pseudobulk PROGENy** (less sensitive to sequencing depth than the mean of per-cell scores): sum of counts per biopsy × compartment (`cell_type_1`) and biopsy × `cell_type_2` (≥ 20 cells and 1,000 counts), one gene set per level so that scores are comparable across cell types (`filter_by_expr` with `group` = cell type, i.e. genes expressed in any cell type, and `filter_by_prop`; immunoglobulin genes removed everywhere, they have no PROGENy weight), normalised to 10⁴ counts and log1p, then ULM with the same PROGENy network. Wide table with `level`, `group`, `n_cells`, `n_counts` and the clinical metadata.
+
+```{python}
+ig = re.compile(r"^(IG[HKL][VDJC]|IGH[AGMDE]\d?$|JCHAIN$)")
+pb_rows = []
+for level in ["cell_type_1", "cell_type_2"]:
+    pb = dc.pp.pseudobulk(adata, sample_col="sample", groups_col=level, layer="counts", mode="sum")
+    dc.pp.filter_samples(pb, min_cells=min_cells, min_counts=1000)
+    pb = pb[:, [gn for gn in pb.var_names if not ig.match(gn)]].copy()
+    dc.pp.filter_by_expr(pb, group=level, min_count=10, min_total_count=15, large_n=10, min_prop=0.7)
+    dc.pp.filter_by_prop(pb, min_prop=0.1, min_smpls=2)
+    sc.pp.normalize_total(pb, target_sum=1e4)
+    sc.pp.log1p(pb)
+    pb_acts, _ = dc.mt.ulm(data=pd.DataFrame(pb.X, index=pb.obs_names, columns=pb.var_names), net=progeny, tmin=5)
+    pb_rows.append(pb_acts.assign(sample=pb.obs["sample"].astype(str).values, level=level, group=pb.obs[level].astype(str).values,
+                                  n_cells=pb.obs["psbulk_cells"].values, n_counts=pb.obs["psbulk_counts"].values, n_genes=pb.n_vars))
+pb_wide = pd.concat(pb_rows, ignore_index=True)[["sample", "level", "group", *progeny["source"].unique(), "n_cells", "n_counts", "n_genes"]].merge(meta, left_on="sample", right_index=True, how="left", validate="many_to_one")
+assert pb_wide["patient_id"].notna().all() and not pb_wide.duplicated(["sample", "level", "group"]).any()
+pb_wide.to_csv(f"{resdir}/progeny_pseudobulk_per_sample_clinical.csv", index=False)
+print(pb_wide.shape)
+pb_wide.groupby(["level", "group"]).agg(biopsies=("sample", "nunique"), genes=("n_genes", "first")).T
+```
+
+Depth check: Spearman correlation across biopsies of the focus pathways with the pseudobulk counts per cell (median of per-cell counts would be similar), per-cell mean vs pseudobulk scores.
+
+```{python}
+dep = adata.obs.groupby(["sample", "cell_type_1"], observed=True)["total_counts"].median().rename("median_depth").reset_index()
+chk = pb_wide[pb_wide["level"] == "cell_type_1"].merge(dep, left_on=["sample", "group"], right_on=["sample", "cell_type_1"])
+cell_means = ps[ps["level"] == "cell_type_1"].pivot_table(index=["sample", "group"], columns="pathway", values="activity").reset_index()
+chk = chk.merge(cell_means, on=["sample", "group"], suffixes=("_pb", "_cell"))
+pd.DataFrame({(g, kind): {pw: stats.spearmanr(d[f"{pw}_{kind}"], d["median_depth"])[0] for pw in focus}
+              for g, d in chk.groupby("group") for kind in ["cell", "pb"]}).round(2)
+```
+
+# Over time
+
+TNFα, JAK-STAT and NF-κB per compartment against days from admission. Lines join the biopsies of a patient in time order (for the same-day inflamed / non-inflamed pairs, the line goes through the inflamed one); triangles: non-inflamed biopsies.
+
+```{python}
+#| fig-width: 16
+#| fig-height: 13
+def time_plot(d, facets, size):
+    line = d[~d["sample"].isin(paired_non_inflamed)].sort_values("days")
+    return (gg.ggplot(d, gg.aes("days", "activity", color="patient_id"))
+            + gg.geom_line(gg.aes(group="patient_id"), data=line, size=0.7)
+            + gg.geom_point(gg.aes(shape="inflammation"), size=3)
+            + facets
+            + gg.scale_color_manual(values=pat_cols)
+            + gg.scale_shape_manual(values={"inflamed": "o", "non_inflamed": "^"})
+            + gg.labs(x="days from admission", y="mean PROGENy activity (ULM)", color="patient", shape="")
+            + gg.theme_bw() + my_theme + gg.theme(figure_size=size))
+
+
+d = ps[(ps["level"] == "cell_type_1") & ps["pathway"].isin(focus)]
+p = time_plot(d, gg.facet_grid("pathway ~ group", scales="free_y"), (16, 13))
+p.save(f"{figdir}/focus_over_time_cell_type_1.pdf", verbose=False)
+p
+```
+
+The same in the immune and stromal cell types (`cell_type_2`), one pathway per figure:
+
+```{python}
+#| fig-width: 20
+#| fig-height: 13
+for pw in focus:
+    d = ps[(ps["level"] == "cell_type_2") & (ps["pathway"] == pw)]
+    p = time_plot(d, gg.facet_wrap("group", scales="free_y", ncol=5), (20, 13)) + gg.ggtitle(pw)
+    p.save(f"{figdir}/{pw}_over_time_cell_type_2.pdf", verbose=False)
+    p.show()
+```
+
+# Albumin, Mayo and days within patients
+
+```{python}
+def rmcorr(x, y, p_):
+    d = pd.DataFrame({"x": x, "y": y, "p": p_}).dropna()
+    d = d[d["p"].map(d["p"].value_counts()) > 1]
+    if len(d) - d["p"].nunique() - 1 < 3:
+        return np.nan, np.nan, len(d), d["p"].nunique(), None, None
+    xc, yc = d["x"] - d.groupby("p")["x"].transform("mean"), d["y"] - d.groupby("p")["y"].transform("mean")
+    r = np.corrcoef(xc, yc)[0, 1]
+    dfree = len(d) - d["p"].nunique() - 1
+    return r, 2 * stats.t.sf(abs(r) * np.sqrt(dfree / (1 - r**2)), dfree), len(d), d["p"].nunique(), xc, yc
+
+
+variables = ["albumin", "Mayo", "days"]
+tested = ps[~ps["sample"].isin(paired_non_inflamed)]
+rows, centred = [], []
+for (level, group, pw), d in tested.groupby(["level", "group", "pathway"]):
+    for var in variables:
+        r, pv, n, npat, xc, yc = rmcorr(d[var].astype(float).values, d["activity"].values, d["patient_id"].values)
+        rows.append({"level": level, "group": group, "pathway": pw, "variable": var, "n": n, "patients": npat, "r_rm": r, "p": pv})
+        if xc is not None and pw in focus and var != "days":
+            centred.append(pd.DataFrame({"level": level, "group": group, "pathway": pw, "variable": var, "x": xc.values, "y": yc.values,
+                                         "patient_id": d["patient_id"].values[xc.index]}))
+res = pd.DataFrame(rows).dropna(subset=["p"])
+res["padj"] = res.groupby(["level", "group", "variable"])["p"].transform(stats.false_discovery_control)  # BH over the 14 pathways
+res.to_csv(f"{resdir}/progeny_rmcorr.csv", index=False)
+centred = pd.concat(centred)
+res[(res["level"] == "cell_type_1") & res["pathway"].isin(focus)].pivot_table(
+    index=["group", "pathway"], columns="variable", values=["r_rm", "p"]).round(3)
+```
+
+rmcorr r of every pathway per compartment and cell type; `*` p < 0.05, `+` BH p < 0.1 (BH over the 14 pathways within each cell type and variable). The focus pathways are in bold.
+
+```{python}
+#| fig-width: 20
+#| fig-height: 14
+d = res.copy()
+d["label"] = d["r_rm"].round(2).astype(str) + np.where(d["padj"] < 0.1, "+", np.where(d["p"] < 0.05, "*", ""))
+order = ["Epithelial", "Immune", "Stromal"] + sorted(set(d.loc[d["level"] == "cell_type_2", "group"]))
+d["group"] = pd.Categorical(d["group"], order[::-1])
+d["level"] = d["level"].map({"cell_type_1": "compartment", "cell_type_2": "cell type"})
+d["level"] = pd.Categorical(d["level"], ["compartment", "cell type"])
+p = (gg.ggplot(d, gg.aes("pathway", "group", fill="r_rm"))
+     + gg.geom_tile(color="white")
+     + gg.geom_text(gg.aes(label="label"), size=8)
+     + gg.facet_grid("level ~ variable", scales="free_y", space="free_y")
+     + gg.scale_fill_gradient2(low=tab10[0], mid="white", high=tab10[3], limits=(-1, 1))
+     + gg.labs(x="", y="", fill="rmcorr r")
+     + gg.theme_bw() + my_theme
+     + gg.theme(figure_size=(20, 14), axis_text_x=gg.element_text(rotation=60, ha="right", size=12), axis_text_y=gg.element_text(size=12)))
+p.save(f"{figdir}/progeny_rmcorr_heatmap.pdf", verbose=False)
+p
+```
+
+Centred activity against centred albumin and Mayo for the focus pathways per compartment, with a least-squares line per patient:
+
+```{python}
+#| fig-width: 16
+#| fig-height: 13
+def per_patient_lines(df, by):
+    seg = []
+    for key, g in df.groupby(by + ["patient_id"], observed=True):
+        if g["x"].nunique() > 1:
+            s, a = np.polyfit(g["x"], g["y"], 1)
+            x0, x1 = g["x"].min(), g["x"].max()
+            seg.append(dict(zip(by + ["patient_id"], key)) | {"x0": x0, "x1": x1, "y0": a + s * x0, "y1": a + s * x1})
+    return pd.DataFrame(seg)
+
+
+st = res.set_index(["level", "group", "pathway", "variable"])
+for var in ["albumin", "Mayo"]:
+    d = centred[(centred["level"] == "cell_type_1") & (centred["variable"] == var)].copy()
+    d["panel"] = [f"{g} | {pw}\nr {st.loc[('cell_type_1', g, pw, var), 'r_rm']:.2f}, p {st.loc[('cell_type_1', g, pw, var), 'p']:.2g}"
+                  for g, pw in zip(d["group"], d["pathway"])]
+    d["panel"] = pd.Categorical(d["panel"], sorted(d["panel"].unique(), key=lambda s: (focus.index(s.split(" | ")[1].split("\n")[0]), s)))
+    seg = per_patient_lines(d, ["panel"])
+    p = (gg.ggplot(d, gg.aes("x", "y"))
+         + gg.geom_hline(yintercept=0, color="lightgrey")
+         + gg.geom_vline(xintercept=0, color="lightgrey")
+         + gg.geom_segment(gg.aes(x="x0", xend="x1", y="y0", yend="y1", color="patient_id"), data=seg, size=0.8)
+         + gg.geom_point(gg.aes(color="patient_id"), size=3)
+         + gg.facet_wrap("panel", ncol=3, scales="free_y")
+         + gg.scale_color_manual(values=pat_cols)
+         + gg.labs(x=f"{var} (centred per patient)", y="mean activity (centred per patient)", color="patient")
+         + gg.theme_bw() + my_theme + gg.theme(figure_size=(16, 13), strip_text=gg.element_text(size=13)))
+    p.save(f"{figdir}/focus_vs_{var}_cell_type_1.pdf", verbose=False)
+    p.show()
+```
+
+Focus pathways with p < 0.05 at the cell type level:
+
+```{python}
+res[res["pathway"].isin(focus) & (res["p"] < 0.05) & (res["variable"] != "days")].sort_values("p").round(3)
+```
+
+# Session info
+
+```{python}
+session_info.show()
+```
